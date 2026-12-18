@@ -9,11 +9,13 @@ import {
   FileSpreadsheet,
   Home,
   LayoutDashboard,
+  Loader2,
   LogOut,
   Menu,
   Moon,
   Plus,
   ShieldAlert,
+  Sparkles,
   Sun,
   Trash2,
   Upload,
@@ -30,9 +32,11 @@ import {
 } from 'recharts';
 import type {
   AcademicClass,
+  AiFeatureFlags,
   Chapter,
   DifficultyLevel,
   Examination,
+  GeneratedMcqDraft,
   Question,
   QuestionType,
   Subject,
@@ -59,6 +63,8 @@ interface TeacherDashboardData {
     status: string;
     submittedAt: string | null;
   }>;
+  aiFeatures: AiFeatureFlags;
+  aiQuotaUsedToday: number;
 }
 
 interface TeacherDashboardProps {
@@ -78,6 +84,7 @@ export function TeacherDashboard({
 }: TeacherDashboardProps) {
   const [tab, setTab] = useState<'overview' | 'questions' | 'exams' | 'analytics'>('overview');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const [data, setData] = useState<TeacherDashboardData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -110,6 +117,21 @@ export function TeacherDashboard({
     errorCount: number;
     errors: { rowNumber: number; message: string }[];
   } | null>(null);
+
+  // AI Question Generator & Review Workbench
+  const [showAiGen, setShowAiGen] = useState(false);
+  const [aiForm, setAiForm] = useState({
+    classId: 'c10',
+    subjectId: 'phy',
+    chapterId: 'ch_phy_opt',
+    topic: '',
+    difficulty: 'medium' as DifficultyLevel,
+    count: 3,
+  });
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiSaving, setAiSaving] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [aiDrafts, setAiDrafts] = useState<Array<GeneratedMcqDraft & { approved: boolean }>>([]);
 
   // Exam builder state
   const [showExamForm, setShowExamForm] = useState(false);
@@ -152,6 +174,10 @@ export function TeacherDashboard({
       }
       if (res.chapters.length > 0) {
         setNewQ((prev) => ({
+          ...prev,
+          chapterId: res.chapters.find((c) => c.subjectId === prev.subjectId)?.id || res.chapters[0].id,
+        }));
+        setAiForm((prev) => ({
           ...prev,
           chapterId: res.chapters.find((c) => c.subjectId === prev.subjectId)?.id || res.chapters[0].id,
         }));
@@ -278,6 +304,84 @@ export function TeacherDashboard({
       await loadDashboard();
     } catch (err: any) {
       setBannerMsg({ type: 'err', text: err.message });
+    }
+  }
+
+  async function handleAiGenerateQuestions(e: React.FormEvent) {
+    e.preventDefault();
+    setAiError(null);
+    setAiLoading(true);
+    try {
+      const res = await apiFetch<{
+        draftQuestions: GeneratedMcqDraft[];
+        rejectedCount: number;
+        quotaUsedToday?: number;
+      }>('/api/teacher/ai/generate-questions', {
+        method: 'POST',
+        body: {
+          classId: aiForm.classId,
+          subjectId: aiForm.subjectId,
+          chapterId: aiForm.chapterId,
+          topic: aiForm.topic,
+          difficulty: aiForm.difficulty,
+          count: Number(aiForm.count),
+        },
+      });
+      setAiDrafts(res.draftQuestions.map((q) => ({ ...q, approved: true })));
+      if (typeof res.quotaUsedToday === 'number') {
+        setData((prev) => (prev ? { ...prev, aiQuotaUsedToday: res.quotaUsedToday! } : prev));
+      }
+      if (res.rejectedCount > 0) {
+        setBannerMsg({
+          type: 'ok',
+          text: `Generated ${res.draftQuestions.length} validated draft MCQs (${res.rejectedCount} malformed draft filtered out). Review and approve before saving.`,
+        });
+      }
+    } catch (err: any) {
+      setAiError(err.message || 'Failed to generate AI questions.');
+    } finally {
+      setAiLoading(false);
+    }
+  }
+
+  async function handleApproveAndSaveAiDrafts() {
+    const selected = aiDrafts.filter((q) => q.approved);
+    if (selected.length === 0) {
+      setAiError('Select at least one reviewed question to save to the Question Bank.');
+      return;
+    }
+    setAiError(null);
+    setAiSaving(true);
+    try {
+      const res = await apiFetch<{ insertedCount: number }>('/api/teacher/questions/batch', {
+        method: 'POST',
+        body: {
+          classId: aiForm.classId,
+          subjectId: aiForm.subjectId,
+          chapterId: aiForm.chapterId,
+          questions: selected.map((q) => ({
+            prompt: q.prompt,
+            formula: q.formula,
+            options: q.options,
+            correctAnswer: q.correctAnswer,
+            explanation: q.explanation,
+            marks: Number(q.marks),
+            negativeMarks: Number(q.negativeMarks),
+            difficulty: q.difficulty,
+          })),
+        },
+      });
+      setBannerMsg({
+        type: 'ok',
+        text: `Approved and saved ${res.insertedCount} AI-generated question(s) to the Question Bank.`,
+      });
+      setAiDrafts([]);
+      setShowAiGen(false);
+      await loadDashboard();
+    } catch (err: any) {
+      setAiError(err.message || 'Failed to save approved questions.');
+    } finally {
+      setAiSaving(false);
     }
   }
 
@@ -409,27 +513,23 @@ export function TeacherDashboard({
 
       <div className="flex-1 flex flex-col min-w-0">
         <header className="h-16 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-4 sm:px-6 flex items-center justify-between gap-4">
-          <div className="min-w-0">
-            <p className="text-sm font-bold truncate">{user.name}</p>
-            <p className="text-xs text-slate-500 truncate">
-              {user.qualification || 'Olympiad Faculty'} · {user.schoolName || 'Academic Council'}
-            </p>
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              aria-label="Open mobile navigation"
+              onClick={() => setMobileNavOpen(true)}
+              className="lg:hidden p-2 rounded-lg border border-slate-200 dark:border-slate-800 shrink-0"
+            >
+              <Menu className="w-4 h-4" />
+            </button>
+            <div className="min-w-0">
+              <p className="text-sm font-bold truncate">{user.name}</p>
+              <p className="text-xs text-slate-500 truncate">
+                {user.qualification || 'Olympiad Faculty'} · {user.schoolName || 'Academic Council'}
+              </p>
+            </div>
           </div>
           <div className="flex items-center gap-2 shrink-0">
-            <div className="flex lg:hidden gap-1">
-              {navItems.map((n) => (
-                <button
-                  key={n.id}
-                  type="button"
-                  onClick={() => setTab(n.id)}
-                  className={`px-2.5 py-1.5 text-xs rounded-lg ${
-                    tab === n.id ? 'bg-blue-700 text-white' : 'border border-slate-200 dark:border-slate-800'
-                  }`}
-                >
-                  {n.label.split(' ')[0]}
-                </button>
-              ))}
-            </div>
             <button
               type="button"
               onClick={onToggleTheme}
@@ -441,12 +541,69 @@ export function TeacherDashboard({
             <button
               type="button"
               onClick={onLogout}
-              className="lg:hidden px-3 py-1.5 text-xs font-medium text-rose-700 border border-rose-200 rounded-lg"
+              className="lg:hidden px-3 py-1.5 text-xs font-medium text-rose-700 dark:text-rose-400 border border-rose-200 dark:border-rose-800 rounded-lg"
             >
               Logout
             </button>
           </div>
         </header>
+
+        {mobileNavOpen && (
+          <div className="fixed inset-0 z-50 bg-slate-950/60 lg:hidden flex">
+            <div className="w-64 bg-white dark:bg-slate-900 h-full p-4 flex flex-col justify-between">
+              <div>
+                <div className="flex items-center justify-between pb-4 border-b border-slate-200 dark:border-slate-800">
+                  <span className="font-bold">Teacher Studio</span>
+                  <button type="button" aria-label="Close mobile navigation" onClick={() => setMobileNavOpen(false)}>
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                <nav className="mt-4 space-y-1">
+                  {navItems.map((item) => {
+                    const Icon = item.icon;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          setTab(item.id);
+                          setMobileNavOpen(false);
+                        }}
+                        className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-lg text-sm font-medium ${
+                          tab === item.id
+                            ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300'
+                            : 'hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <Icon className="w-4 h-4 shrink-0" />
+                        <span>{item.label}</span>
+                      </button>
+                    );
+                  })}
+                </nav>
+              </div>
+              <div className="space-y-1 border-t border-slate-200 dark:border-slate-800 pt-3">
+                <button
+                  type="button"
+                  onClick={onGoHome}
+                  className="w-full flex items-center gap-2.5 px-3 py-2 text-sm rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <Home className="w-4 h-4" />
+                  <span>Public Website</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onLogout}
+                  className="w-full flex items-center gap-2.5 px-3 py-2 text-sm text-rose-600 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                >
+                  <LogOut className="w-4 h-4" />
+                  <span>Sign Out</span>
+                </button>
+              </div>
+            </div>
+            <div className="flex-1" onClick={() => setMobileNavOpen(false)} />
+          </div>
+        )}
 
         <main className="flex-1 p-4 sm:p-6 max-w-[1280px] w-full mx-auto space-y-6">
           {bannerMsg && (
@@ -608,6 +765,15 @@ export function TeacherDashboard({
 
                       <button
                         type="button"
+                        onClick={() => setShowAiGen((v) => !v)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-violet-700 hover:bg-violet-800 rounded-lg"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>AI Question Generator</span>
+                      </button>
+
+                      <button
+                        type="button"
                         onClick={() => setShowQForm((v) => !v)}
                         className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg"
                       >
@@ -616,6 +782,295 @@ export function TeacherDashboard({
                       </button>
                     </div>
                   </div>
+
+                  {/* AI Question Generator & Teacher Approval Workbench */}
+                  {showAiGen && (
+                    <div className="bg-white dark:bg-slate-900 border border-violet-200 dark:border-violet-800/70 rounded-2xl p-6 space-y-5">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <Sparkles className="w-4 h-4 text-violet-700 dark:text-violet-400" />
+                            <h3 className="text-base font-bold">AI Question Generator (Teacher Review Required)</h3>
+                          </div>
+                          <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                            Generates structured 4-option MCQs with explanations. Quota used today: {data.aiQuotaUsedToday} / {data.aiFeatures.dailyUserQuota}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowAiGen(false)}
+                          aria-label="Close AI Question Generator"
+                          className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+
+                      {!data.aiFeatures.question_gen ? (
+                        <div className="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200">
+                          AI Question Generator is currently disabled by the platform administrator.
+                        </div>
+                      ) : (
+                        <form onSubmit={handleAiGenerateQuestions} className="space-y-4">
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
+                            <select
+                              aria-label="AI Class"
+                              value={aiForm.classId}
+                              onChange={(e) => setAiForm({ ...aiForm, classId: e.target.value })}
+                              className="px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                            >
+                              {data.classes.map((c) => (
+                                <option key={c.id} value={c.id}>
+                                  {c.name}
+                                </option>
+                              ))}
+                            </select>
+                            <select
+                              aria-label="AI Subject"
+                              value={aiForm.subjectId}
+                              onChange={(e) => {
+                                const sId = e.target.value;
+                                const firstChap = data.chapters.find((c) => c.subjectId === sId);
+                                setAiForm({
+                                  ...aiForm,
+                                  subjectId: sId,
+                                  chapterId: firstChap?.id || aiForm.chapterId,
+                                });
+                              }}
+                              className="px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                            >
+                              {data.subjects.map((s) => (
+                                <option key={s.id} value={s.id}>
+                                  {s.name}
+                                </option>
+                              ))}
+                            </select>
+                            <select
+                              aria-label="AI Chapter"
+                              value={aiForm.chapterId}
+                              onChange={(e) => setAiForm({ ...aiForm, chapterId: e.target.value })}
+                              className="px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                            >
+                              {data.chapters.map((ch) => (
+                                <option key={ch.id} value={ch.id}>
+                                  {ch.name}
+                                </option>
+                              ))}
+                            </select>
+                            <input
+                              required
+                              type="text"
+                              value={aiForm.topic}
+                              onChange={(e) => setAiForm({ ...aiForm, topic: e.target.value })}
+                              placeholder="Topic (e.g. Snell's Law & Total Internal Reflection)"
+                              className="lg:col-span-2 px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                            />
+                            <div className="flex gap-2">
+                              <select
+                                aria-label="AI Difficulty"
+                                value={aiForm.difficulty}
+                                onChange={(e) =>
+                                  setAiForm({ ...aiForm, difficulty: e.target.value as DifficultyLevel })
+                                }
+                                className="flex-1 px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                              >
+                                <option value="easy">Easy</option>
+                                <option value="medium">Medium</option>
+                                <option value="hard">Hard</option>
+                                <option value="olympiad">Olympiad</option>
+                              </select>
+                              <input
+                                aria-label="Question count"
+                                type="number"
+                                min={1}
+                                max={10}
+                                value={aiForm.count}
+                                onChange={(e) => setAiForm({ ...aiForm, count: Number(e.target.value) })}
+                                className="w-16 px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums"
+                              />
+                            </div>
+                          </div>
+
+                          {aiError && (
+                            <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 text-xs text-rose-800 dark:text-rose-200">
+                              {aiError}
+                            </div>
+                          )}
+
+                          <div className="flex items-center justify-end gap-2">
+                            <button
+                              type="submit"
+                              disabled={aiLoading}
+                              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-violet-700 hover:bg-violet-800 disabled:opacity-50 rounded-lg"
+                            >
+                              {aiLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                              <span>{aiLoading ? 'Generating MCQs...' : 'Generate Draft Questions'}</span>
+                            </button>
+                          </div>
+                        </form>
+                      )}
+
+                      {/* Teacher Review & Approval Queue */}
+                      {aiDrafts.length > 0 && (
+                        <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-4">
+                          <div className="flex flex-wrap items-center justify-between gap-3">
+                            <p className="text-sm font-bold">
+                              Review Drafts ({aiDrafts.filter((q) => q.approved).length} of {aiDrafts.length} approved)
+                            </p>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setAiDrafts([])}
+                                className="px-3 py-1.5 text-xs font-medium border border-slate-300 dark:border-slate-700 rounded-lg"
+                              >
+                                Discard Drafts
+                              </button>
+                              <button
+                                type="button"
+                                disabled={aiSaving}
+                                onClick={handleApproveAndSaveAiDrafts}
+                                className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 rounded-lg"
+                              >
+                                {aiSaving ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <CheckCircle2 className="w-3.5 h-3.5" />
+                                )}
+                                <span>
+                                  {aiSaving
+                                    ? 'Saving...'
+                                    : `Approve & Save Selected (${aiDrafts.filter((q) => q.approved).length})`}
+                                </span>
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="space-y-3">
+                            {aiDrafts.map((draft, idx) => (
+                              <div
+                                key={draft.tempId}
+                                className={`p-4 rounded-xl border space-y-3 ${
+                                  draft.approved
+                                    ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50/30 dark:bg-emerald-950/20'
+                                    : 'border-slate-200 dark:border-slate-800 opacity-70'
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-3">
+                                  <label className="inline-flex items-center gap-2 text-xs font-bold cursor-pointer">
+                                    <input
+                                      type="checkbox"
+                                      checked={draft.approved}
+                                      onChange={(e) =>
+                                        setAiDrafts((prev) =>
+                                          prev.map((d, i) =>
+                                            i === idx ? { ...d, approved: e.target.checked } : d
+                                          )
+                                        )
+                                      }
+                                    />
+                                    <span>Draft #{idx + 1} · Approve for Question Bank</span>
+                                  </label>
+                                  <div className="flex items-center gap-2 text-xs">
+                                    <span className="uppercase font-semibold text-slate-500">
+                                      {draft.difficulty}
+                                    </span>
+                                    <input
+                                      aria-label={`Draft ${idx + 1} marks`}
+                                      type="number"
+                                      min={1}
+                                      max={20}
+                                      value={draft.marks}
+                                      onChange={(e) =>
+                                        setAiDrafts((prev) =>
+                                          prev.map((d, i) =>
+                                            i === idx ? { ...d, marks: Number(e.target.value) } : d
+                                          )
+                                        )
+                                      }
+                                      className="w-14 px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums"
+                                    />
+                                    <span className="text-slate-500">marks</span>
+                                  </div>
+                                </div>
+
+                                <textarea
+                                  rows={2}
+                                  value={draft.prompt}
+                                  onChange={(e) =>
+                                    setAiDrafts((prev) =>
+                                      prev.map((d, i) => (i === idx ? { ...d, prompt: e.target.value } : d))
+                                    )
+                                  }
+                                  className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                                />
+
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                  {draft.options.map((opt, optIdx) => (
+                                    <input
+                                      key={optIdx}
+                                      type="text"
+                                      value={opt}
+                                      onChange={(e) => {
+                                        const val = e.target.value;
+                                        setAiDrafts((prev) =>
+                                          prev.map((d, i) => {
+                                            if (i !== idx) return d;
+                                            const nextOpts = [...d.options] as [string, string, string, string];
+                                            const wasCorrect = d.correctAnswer === nextOpts[optIdx];
+                                            nextOpts[optIdx] = val;
+                                            return {
+                                              ...d,
+                                              options: nextOpts,
+                                              correctAnswer: wasCorrect ? val : d.correctAnswer,
+                                            };
+                                          })
+                                        );
+                                      }}
+                                      className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                                    />
+                                  ))}
+                                </div>
+
+                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                  <select
+                                    aria-label={`Correct answer for draft ${idx + 1}`}
+                                    value={draft.correctAnswer}
+                                    onChange={(e) =>
+                                      setAiDrafts((prev) =>
+                                        prev.map((d, i) =>
+                                          i === idx ? { ...d, correctAnswer: e.target.value } : d
+                                        )
+                                      )
+                                    }
+                                    className="px-2.5 py-1.5 text-xs rounded-lg border border-emerald-300 dark:border-emerald-800 bg-white dark:bg-slate-950 font-medium"
+                                  >
+                                    {draft.options.map((o, oIdx) => (
+                                      <option key={oIdx} value={o}>
+                                        Correct: {o}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <input
+                                    type="text"
+                                    value={draft.explanation}
+                                    onChange={(e) =>
+                                      setAiDrafts((prev) =>
+                                        prev.map((d, i) =>
+                                          i === idx ? { ...d, explanation: e.target.value } : d
+                                        )
+                                      )
+                                    }
+                                    placeholder="Solution explanation"
+                                    className="sm:col-span-2 px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                                  />
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {/* Bulk Import Validation Report */}
                   {importReport && (

@@ -4,16 +4,21 @@ import {
   BarChart3,
   Bell,
   BookOpen,
+  Bot,
   CheckCircle2,
   ClipboardList,
   Download,
   Home,
   LayoutDashboard,
+  Loader2,
   LogOut,
   Menu,
   Moon,
   PlayCircle,
+  Send,
+  Sparkles,
   Sun,
+  Trash2,
   Trophy,
   X,
 } from 'lucide-react';
@@ -29,10 +34,16 @@ import {
   YAxis,
 } from 'recharts';
 import type {
+  AiFeatureFlags,
+  AiPerformanceReport,
+  AiPracticeSession,
+  AiTutorMessage,
   CertificateRecord,
+  DifficultyLevel,
   Examination,
   NoticeItem,
   StudyMaterial,
+  Subject,
   UserAccount,
 } from '../shared/types';
 import { apiFetch, downloadProtectedFile, formatAnswerDisplay } from '../utils/api';
@@ -67,6 +78,9 @@ interface StudentDashboardData {
   certificates: CertificateRecord[];
   notices: NoticeItem[];
   materials: StudyMaterial[];
+  subjects: Subject[];
+  aiFeatures: AiFeatureFlags;
+  aiQuotaUsedToday: number;
 }
 
 interface StudentDashboardProps {
@@ -88,7 +102,9 @@ export function StudentDashboard({
   onGoHome,
   onLogout,
 }: StudentDashboardProps) {
-  const [tab, setTab] = useState<'overview' | 'exams' | 'results' | 'materials' | 'certificates'>('overview');
+  const [tab, setTab] = useState<
+    'overview' | 'exams' | 'results' | 'ai_tutor' | 'ai_coach' | 'materials' | 'certificates'
+  >('overview');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
@@ -98,6 +114,48 @@ export function StudentDashboard({
 
   const [selectedResult, setSelectedResult] = useState<any | null>(null);
   const [resultLoading, setResultLoading] = useState(false);
+
+  // AI Explanation state (per question in published results)
+  const [aiExplanations, setAiExplanations] = useState<
+    Record<
+      string,
+      {
+        coreConcept: string;
+        whyMissed: string;
+        stepByStepSolution: string;
+        examTip: string;
+      }
+    >
+  >({});
+  const [explainLoadingId, setExplainLoadingId] = useState<string | null>(null);
+  const [explainErrors, setExplainErrors] = useState<Record<string, string>>({});
+
+  // AI Tutor state
+  const [tutorMessages, setTutorMessages] = useState<AiTutorMessage[]>([]);
+  const [tutorInput, setTutorInput] = useState('');
+  const [tutorSubject, setTutorSubject] = useState('');
+  const [tutorIncludePractice, setTutorIncludePractice] = useState(false);
+  const [tutorLoading, setTutorLoading] = useState(false);
+  const [tutorError, setTutorError] = useState<string | null>(null);
+  const [tutorQuizAnswers, setTutorQuizAnswers] = useState<Record<string, string>>({});
+
+  // AI Performance Analyzer state
+  const [perfReport, setPerfReport] = useState<AiPerformanceReport | null>(null);
+  const [perfLoading, setPerfLoading] = useState(false);
+  const [perfError, setPerfError] = useState<string | null>(null);
+
+  // AI Practice Generator state
+  const [practiceForm, setPracticeForm] = useState({
+    subjectId: '',
+    topic: '',
+    difficulty: 'medium' as DifficultyLevel,
+    count: 5,
+  });
+  const [practiceSession, setPracticeSession] = useState<AiPracticeSession | null>(null);
+  const [practiceAnswers, setPracticeAnswers] = useState<Record<string, string>>({});
+  const [practiceSubmitted, setPracticeSubmitted] = useState(false);
+  const [practiceLoading, setPracticeLoading] = useState(false);
+  const [practiceError, setPracticeError] = useState<string | null>(null);
 
   async function loadDashboard() {
     setLoading(true);
@@ -112,9 +170,20 @@ export function StudentDashboard({
     }
   }
 
+  async function loadTutorHistory() {
+    try {
+      const res = await apiFetch<{ messages: AiTutorMessage[] }>('/api/student/ai/tutor/history');
+      setTutorMessages(res.messages);
+    } catch {
+      // silent if initial fetch skipped
+    }
+  }
+
   async function openResultDetail(attemptId: string) {
     setTab('results');
     setResultLoading(true);
+    setAiExplanations({});
+    setExplainErrors({});
     try {
       const res = await apiFetch(`/api/student/results/${attemptId}`);
       setSelectedResult(res);
@@ -125,8 +194,130 @@ export function StudentDashboard({
     }
   }
 
+  async function handleExplainQuestion(attemptId: string, questionId: string) {
+    setExplainLoadingId(questionId);
+    setExplainErrors((prev) => {
+      const copy = { ...prev };
+      delete copy[questionId];
+      return copy;
+    });
+    try {
+      const res = await apiFetch<{
+        coreConcept: string;
+        whyMissed: string;
+        stepByStepSolution: string;
+        examTip: string;
+        quotaUsedToday: number;
+      }>('/api/student/ai/explain-question', {
+        method: 'POST',
+        body: { attemptId, questionId },
+      });
+      setAiExplanations((prev) => ({
+        ...prev,
+        [questionId]: {
+          coreConcept: res.coreConcept,
+          whyMissed: res.whyMissed,
+          stepByStepSolution: res.stepByStepSolution,
+          examTip: res.examTip,
+        },
+      }));
+      setData((prev) => (prev ? { ...prev, aiQuotaUsedToday: res.quotaUsedToday } : prev));
+    } catch (err: any) {
+      setExplainErrors((prev) => ({
+        ...prev,
+        [questionId]: err.message || 'Unable to generate explanation.',
+      }));
+    } finally {
+      setExplainLoadingId(null);
+    }
+  }
+
+  async function handleTutorSend(e?: React.FormEvent, presetText?: string) {
+    if (e) e.preventDefault();
+    const message = (presetText ?? tutorInput).trim();
+    if (!message || tutorLoading) return;
+    setTutorError(null);
+    setTutorLoading(true);
+    try {
+      const res = await apiFetch<{
+        userMessage: AiTutorMessage;
+        assistantMessage: AiTutorMessage;
+        quotaUsedToday: number;
+      }>('/api/student/ai/tutor', {
+        method: 'POST',
+        body: {
+          message,
+          subjectName: tutorSubject || undefined,
+          includePracticeQuestion: tutorIncludePractice,
+        },
+      });
+      setTutorMessages((prev) => [...prev, res.userMessage, res.assistantMessage]);
+      if (!presetText) setTutorInput('');
+      setData((prev) => (prev ? { ...prev, aiQuotaUsedToday: res.quotaUsedToday } : prev));
+    } catch (err: any) {
+      setTutorError(err.message || 'AI Tutor request failed.');
+    } finally {
+      setTutorLoading(false);
+    }
+  }
+
+  async function handleClearTutorHistory() {
+    try {
+      await apiFetch('/api/student/ai/tutor/history', { method: 'DELETE' });
+      setTutorMessages([]);
+    } catch (err: any) {
+      setTutorError(err.message);
+    }
+  }
+
+  async function handleRunPerformanceAnalysis() {
+    setPerfError(null);
+    setPerfLoading(true);
+    try {
+      const res = await apiFetch<{ report: AiPerformanceReport; quotaUsedToday: number }>(
+        '/api/student/ai/performance-analyze',
+        { method: 'POST', body: {} }
+      );
+      setPerfReport(res.report);
+      setData((prev) => (prev ? { ...prev, aiQuotaUsedToday: res.quotaUsedToday } : prev));
+    } catch (err: any) {
+      setPerfError(err.message || 'Performance analysis failed.');
+    } finally {
+      setPerfLoading(false);
+    }
+  }
+
+  async function handleGeneratePractice(e: React.FormEvent) {
+    e.preventDefault();
+    setPracticeError(null);
+    setPracticeLoading(true);
+    try {
+      const res = await apiFetch<{ session: AiPracticeSession; quotaUsedToday: number }>(
+        '/api/student/ai/practice-generate',
+        {
+          method: 'POST',
+          body: {
+            subjectId: practiceForm.subjectId || undefined,
+            topic: practiceForm.topic || undefined,
+            difficulty: practiceForm.difficulty,
+            count: Number(practiceForm.count),
+          },
+        }
+      );
+      setPracticeSession(res.session);
+      setPracticeAnswers({});
+      setPracticeSubmitted(false);
+      setData((prev) => (prev ? { ...prev, aiQuotaUsedToday: res.quotaUsedToday } : prev));
+    } catch (err: any) {
+      setPracticeError(err.message || 'Failed to generate AI practice quiz.');
+    } finally {
+      setPracticeLoading(false);
+    }
+  }
+
   useEffect(() => {
     loadDashboard();
+    loadTutorHistory();
   }, []);
 
   useEffect(() => {
@@ -139,6 +330,8 @@ export function StudentDashboard({
     { id: 'overview', label: 'Overview', icon: LayoutDashboard },
     { id: 'exams', label: 'Mock & Scheduled Exams', icon: ClipboardList },
     { id: 'results', label: 'Results & Analytics', icon: BarChart3 },
+    { id: 'ai_tutor', label: 'AI Science Tutor', icon: Bot },
+    { id: 'ai_coach', label: 'AI Study Coach', icon: Sparkles },
     { id: 'materials', label: 'Study Materials', icon: BookOpen },
     { id: 'certificates', label: 'Certificates', icon: Award },
   ] as const;
@@ -660,9 +853,69 @@ export function StudentDashboard({
                                 </div>
                                 {q.explanation && (
                                   <p className="text-xs text-slate-600 dark:text-slate-300 pt-1">
-                                    Explanation: {q.explanation}
+                                    Official Explanation: {q.explanation}
                                   </p>
                                 )}
+
+                                {/* AI Post-Publication Explanation System */}
+                                <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    {data.aiFeatures?.explanation ? (
+                                      <button
+                                        type="button"
+                                        disabled={explainLoadingId === q.id}
+                                        onClick={() => handleExplainQuestion(selectedResult.attemptId, q.id)}
+                                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-violet-700 dark:text-violet-300 bg-violet-50 dark:bg-violet-950/50 hover:bg-violet-100 dark:hover:bg-violet-900/50 border border-violet-200 dark:border-violet-800 rounded-lg disabled:opacity-50"
+                                      >
+                                        {explainLoadingId === q.id ? (
+                                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                        ) : (
+                                          <Sparkles className="w-3.5 h-3.5" />
+                                        )}
+                                        <span>
+                                          {explainLoadingId === q.id
+                                            ? 'Generating AI Breakdown...'
+                                            : aiExplanations[q.id]
+                                              ? 'Regenerate AI Explanation'
+                                              : 'Explain with AI'}
+                                        </span>
+                                      </button>
+                                    ) : (
+                                      <span className="text-xs text-slate-400">
+                                        AI Question Explanations disabled by administrator.
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  {explainErrors[q.id] && (
+                                    <p className="text-xs text-rose-700 dark:text-rose-300">
+                                      {explainErrors[q.id]}
+                                    </p>
+                                  )}
+
+                                  {aiExplanations[q.id] && (
+                                    <div className="p-3.5 rounded-xl bg-violet-50/60 dark:bg-violet-950/30 border border-violet-200 dark:border-violet-800/70 space-y-2 text-xs">
+                                      <p className="font-bold text-violet-900 dark:text-violet-200">
+                                        Core Concept: {aiExplanations[q.id].coreConcept}
+                                      </p>
+                                      {aiExplanations[q.id].whyMissed && (
+                                        <div className="text-slate-700 dark:text-slate-300">
+                                          <span className="font-semibold">Diagnosis: </span>
+                                          <MathText text={aiExplanations[q.id].whyMissed} />
+                                        </div>
+                                      )}
+                                      <div className="text-slate-700 dark:text-slate-200">
+                                        <span className="font-semibold">Step-by-Step Solution: </span>
+                                        <MathText text={aiExplanations[q.id].stepByStepSolution} />
+                                      </div>
+                                      {aiExplanations[q.id].examTip && (
+                                        <p className="text-violet-800 dark:text-violet-300 font-medium">
+                                          Olympiad Tip: {aiExplanations[q.id].examTip}
+                                        </p>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
                               </div>
                             ))}
                           </div>
@@ -697,6 +950,520 @@ export function StudentDashboard({
                         )}
                       </div>
                     )}
+                  </div>
+                )}
+
+                {/* TAB: AI SCIENCE TUTOR */}
+                {tab === 'ai_tutor' && (
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl flex flex-col min-h-[540px]">
+                    <div className="p-4 sm:p-5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-2.5">
+                        <div className="w-9 h-9 rounded-xl bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 flex items-center justify-center text-blue-700 dark:text-blue-300">
+                          <Bot className="w-5 h-5" />
+                        </div>
+                        <div>
+                          <h2 className="text-base font-bold">AI Science Tutor ({user.className || 'Class 10'})</h2>
+                          <p className="text-xs text-slate-500 tabular-nums">
+                            Concept explanations, examples, and instant practice questions · Daily quota: {data.aiQuotaUsedToday} / {data.aiFeatures.dailyUserQuota}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <select
+                          aria-label="Tutor subject focus"
+                          value={tutorSubject}
+                          onChange={(e) => setTutorSubject(e.target.value)}
+                          className="px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                        >
+                          <option value="">All Science Subjects</option>
+                          {data.subjects.map((s) => (
+                            <option key={s.id} value={s.name}>
+                              {s.name}
+                            </option>
+                          ))}
+                        </select>
+                        {tutorMessages.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={handleClearTutorHistory}
+                            aria-label="Clear tutor conversation"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Clear</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {!data.aiFeatures.tutor ? (
+                      <div className="p-8 text-center text-sm text-amber-800 dark:text-amber-300">
+                        AI Science Tutor is currently disabled by the platform administrator.
+                      </div>
+                    ) : (
+                      <>
+                        <div className="flex-1 p-4 sm:p-5 space-y-4 overflow-y-auto max-h-[460px]">
+                          {tutorMessages.length === 0 ? (
+                            <div className="py-8 text-center space-y-4 max-w-xl mx-auto">
+                              <p className="text-sm text-slate-600 dark:text-slate-300">
+                                Ask any Physics, Chemistry, Biology, Mathematics, or Astronomy question tailored for {user.className || 'Class 10'}.
+                              </p>
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-left">
+                                {[
+                                  "Explain Snell's Law and why violet light bends more in a prism.",
+                                  'Why does Chlorine have higher electron affinity than Fluorine?',
+                                  'Give me an example and practice question on Kepler’s Third Law.',
+                                  'How do I calculate molarity of an NaCl solution step-by-step?',
+                                ].map((sample) => (
+                                  <button
+                                    key={sample}
+                                    type="button"
+                                    onClick={() => handleTutorSend(undefined, sample)}
+                                    className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 hover:border-blue-400 text-xs text-slate-700 dark:text-slate-200 transition-colors"
+                                  >
+                                    {sample}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          ) : (
+                            tutorMessages.map((msg) => (
+                              <div
+                                key={msg.id}
+                                className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
+                              >
+                                <div
+                                  className={`max-w-[85%] rounded-2xl p-4 text-sm space-y-3 ${
+                                    msg.role === 'user'
+                                      ? 'bg-blue-700 text-white'
+                                      : 'bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100'
+                                  }`}
+                                >
+                                  <div className="leading-relaxed whitespace-pre-wrap">
+                                    <MathText text={msg.content} />
+                                  </div>
+
+                                  {msg.suggestedQuestion && (
+                                    <div className="p-3.5 rounded-xl bg-white dark:bg-slate-900 border border-violet-200 dark:border-violet-800 space-y-2 text-xs">
+                                      <p className="font-bold text-violet-700 dark:text-violet-300">
+                                        Practice Check:
+                                      </p>
+                                      <div className="font-medium">
+                                        <MathText text={msg.suggestedQuestion.prompt} />
+                                      </div>
+                                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                                        {msg.suggestedQuestion.options.map((opt) => {
+                                          const picked = tutorQuizAnswers[msg.id];
+                                          const isChosen = picked === opt;
+                                          const isRight = opt === msg.suggestedQuestion!.correctAnswer;
+                                          return (
+                                            <button
+                                              key={opt}
+                                              type="button"
+                                              onClick={() =>
+                                                setTutorQuizAnswers((prev) => ({ ...prev, [msg.id]: opt }))
+                                              }
+                                              className={`text-left px-3 py-2 rounded-lg border transition-colors ${
+                                                picked
+                                                  ? isRight
+                                                    ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-900 dark:text-emerald-200 font-semibold'
+                                                    : isChosen
+                                                      ? 'border-rose-500 bg-rose-50 dark:bg-rose-950/50 text-rose-900 dark:text-rose-200'
+                                                      : 'border-slate-200 dark:border-slate-800 opacity-70'
+                                                  : 'border-slate-200 dark:border-slate-700 hover:border-blue-500'
+                                              }`}
+                                            >
+                                              <MathText text={opt} />
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                      {tutorQuizAnswers[msg.id] && (
+                                        <p className="text-slate-600 dark:text-slate-300 pt-1">
+                                          <span className="font-semibold">Explanation: </span>
+                                          <MathText text={msg.suggestedQuestion.explanation} />
+                                        </p>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            ))
+                          )}
+                        </div>
+
+                        <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-2">
+                          {tutorError && (
+                            <p className="text-xs text-rose-700 dark:text-rose-300">{tutorError}</p>
+                          )}
+                          <form onSubmit={(e) => handleTutorSend(e)} className="flex flex-col sm:flex-row gap-2">
+                            <input
+                              type="text"
+                              value={tutorInput}
+                              onChange={(e) => setTutorInput(e.target.value)}
+                              placeholder="Ask your science question..."
+                              className="flex-1 px-3.5 py-2.5 text-sm rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                            />
+                            <div className="flex items-center gap-3">
+                              <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={tutorIncludePractice}
+                                  onChange={(e) => setTutorIncludePractice(e.target.checked)}
+                                />
+                                <span>Add practice Q</span>
+                              </label>
+                              <button
+                                type="submit"
+                                disabled={tutorLoading || tutorInput.trim().length < 2}
+                                className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 rounded-xl whitespace-nowrap"
+                              >
+                                {tutorLoading ? (
+                                  <Loader2 className="w-4 h-4 animate-spin" />
+                                ) : (
+                                  <Send className="w-4 h-4" />
+                                )}
+                                <span>{tutorLoading ? 'Thinking...' : 'Ask Tutor'}</span>
+                              </button>
+                            </div>
+                          </form>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {/* TAB: AI STUDY COACH (PERFORMANCE ANALYZER + PERSONALIZED PRACTICE GENERATOR) */}
+                {tab === 'ai_coach' && (
+                  <div className="space-y-6">
+                    {/* 1. AI Performance Analyzer */}
+                    <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-5">
+                      <div className="flex flex-wrap items-center justify-between gap-4">
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <BarChart3 className="w-5 h-5 text-blue-700 dark:text-blue-400" />
+                            <h2 className="text-lg font-bold">AI Performance Analyzer</h2>
+                          </div>
+                          <p className="text-xs text-slate-500 mt-0.5">
+                            Diagnoses your real strengths, weak subjects, weak chapters, and study plan strictly from published database results.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={perfLoading || !data.aiFeatures.analyzer}
+                          onClick={handleRunPerformanceAnalysis}
+                          className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 rounded-xl"
+                        >
+                          {perfLoading ? (
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                          ) : (
+                            <Sparkles className="w-4 h-4" />
+                          )}
+                          <span>{perfLoading ? 'Analyzing Results...' : 'Analyze My Performance'}</span>
+                        </button>
+                      </div>
+
+                      {!data.aiFeatures.analyzer && (
+                        <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200">
+                          AI Performance Analyzer is currently disabled by the platform administrator.
+                        </div>
+                      )}
+
+                      {perfError && (
+                        <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 text-xs text-rose-800 dark:text-rose-200">
+                          {perfError}
+                        </div>
+                      )}
+
+                      {perfReport && (
+                        <div className="space-y-5 pt-2 border-t border-slate-200 dark:border-slate-800">
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 tabular-nums">
+                            <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                              <p className="text-xs text-slate-500">Published Exams Analyzed</p>
+                              <p className="text-lg font-bold">{perfReport.statsSnapshot.examsCount}</p>
+                            </div>
+                            <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                              <p className="text-xs text-slate-500">Real Avg Score</p>
+                              <p className="text-lg font-bold text-blue-700 dark:text-blue-400">
+                                {perfReport.statsSnapshot.avgPercentage}%
+                              </p>
+                            </div>
+                            <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                              <p className="text-xs text-slate-500">Real Highest Score</p>
+                              <p className="text-lg font-bold">{perfReport.statsSnapshot.highestPercentage}%</p>
+                            </div>
+                            <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                              <p className="text-xs text-slate-500">Real Accuracy</p>
+                              <p className="text-lg font-bold">{perfReport.statsSnapshot.avgAccuracy}%</p>
+                            </div>
+                          </div>
+
+                          <p className="text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
+                            {perfReport.summary}
+                          </p>
+
+                          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+                            <div className="p-4 rounded-xl bg-emerald-50/50 dark:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-900 space-y-2">
+                              <h3 className="text-xs font-bold uppercase text-emerald-800 dark:text-emerald-300">
+                                Verified Strengths
+                              </h3>
+                              <ul className="list-disc pl-4 space-y-1 text-xs text-slate-700 dark:text-slate-300">
+                                {perfReport.strengths.map((s, i) => (
+                                  <li key={i}>{s}</li>
+                                ))}
+                              </ul>
+                            </div>
+
+                            <div className="p-4 rounded-xl bg-amber-50/50 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-900 space-y-2">
+                              <h3 className="text-xs font-bold uppercase text-amber-800 dark:text-amber-300">
+                                Weak Subjects
+                              </h3>
+                              <div className="space-y-2 text-xs">
+                                {perfReport.weakSubjects.map((ws, i) => (
+                                  <div key={i}>
+                                    <p className="font-semibold tabular-nums">
+                                      {ws.subject} ({ws.currentScore}% score · {ws.accuracy}% acc)
+                                    </p>
+                                    <p className="text-slate-600 dark:text-slate-300">{ws.diagnosis}</p>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+
+                            <div className="p-4 rounded-xl bg-rose-50/50 dark:bg-rose-950/20 border border-rose-200 dark:border-rose-900 space-y-2">
+                              <h3 className="text-xs font-bold uppercase text-rose-800 dark:text-rose-300">
+                                Priority Weak Chapters
+                              </h3>
+                              <div className="space-y-2 text-xs">
+                                {perfReport.weakChapters.map((wc, i) => (
+                                  <div key={i}>
+                                    <p className="font-semibold tabular-nums">
+                                      {wc.chapter} ({wc.accuracy}% acc)
+                                    </p>
+                                    <p className="text-slate-600 dark:text-slate-300">{wc.recommendation}</p>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="space-y-3">
+                            <h3 className="text-sm font-bold">Suggested Personalized Study Plan</h3>
+                            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                              {perfReport.studyPlan.map((step, i) => (
+                                <div
+                                  key={i}
+                                  className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2"
+                                >
+                                  <p className="text-xs font-bold text-blue-700 dark:text-blue-400">
+                                    {step.phase}
+                                  </p>
+                                  <p className="text-sm font-semibold">{step.focus}</p>
+                                  <ul className="list-disc pl-4 space-y-1 text-xs text-slate-600 dark:text-slate-300">
+                                    {step.actionItems.map((act, idx) => (
+                                      <li key={idx}>{act}</li>
+                                    ))}
+                                  </ul>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* 2. AI Practice Generator (Isolated from Official Exam Results) */}
+                    <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <Sparkles className="w-5 h-5 text-violet-700 dark:text-violet-400" />
+                            <h2 className="text-lg font-bold">AI Personalized Practice Generator</h2>
+                          </div>
+                          <p className="text-xs text-slate-500 mt-0.5">
+                            Generates targeted practice sets from your class ({user.className || 'Class 10'}) and weakest chapters. Practice scores never alter official examination records.
+                          </p>
+                        </div>
+                      </div>
+
+                      {!data.aiFeatures.practice ? (
+                        <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200">
+                          AI Practice Generator is currently disabled by the platform administrator.
+                        </div>
+                      ) : (
+                        <form onSubmit={handleGeneratePractice} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+                          <select
+                            aria-label="Practice subject"
+                            value={practiceForm.subjectId}
+                            onChange={(e) => setPracticeForm({ ...practiceForm, subjectId: e.target.value })}
+                            className="px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                          >
+                            <option value="">Auto (Weakest Chapters)</option>
+                            {data.subjects.map((s) => (
+                              <option key={s.id} value={s.id}>
+                                {s.name}
+                              </option>
+                            ))}
+                          </select>
+                          <input
+                            type="text"
+                            value={practiceForm.topic}
+                            onChange={(e) => setPracticeForm({ ...practiceForm, topic: e.target.value })}
+                            placeholder="Optional focus topic..."
+                            className="lg:col-span-2 px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                          />
+                          <div className="flex gap-2">
+                            <select
+                              aria-label="Practice difficulty"
+                              value={practiceForm.difficulty}
+                              onChange={(e) =>
+                                setPracticeForm({
+                                  ...practiceForm,
+                                  difficulty: e.target.value as DifficultyLevel,
+                                })
+                              }
+                              className="flex-1 px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                            >
+                              <option value="easy">Easy</option>
+                              <option value="medium">Medium</option>
+                              <option value="hard">Hard</option>
+                              <option value="olympiad">Olympiad</option>
+                            </select>
+                            <input
+                              aria-label="Practice question count"
+                              type="number"
+                              min={3}
+                              max={8}
+                              value={practiceForm.count}
+                              onChange={(e) =>
+                                setPracticeForm({ ...practiceForm, count: Number(e.target.value) })
+                              }
+                              className="w-16 px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums"
+                            />
+                          </div>
+                          <button
+                            type="submit"
+                            disabled={practiceLoading}
+                            className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-violet-700 hover:bg-violet-800 disabled:opacity-50 rounded-lg"
+                          >
+                            {practiceLoading ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Sparkles className="w-3.5 h-3.5" />
+                            )}
+                            <span>{practiceLoading ? 'Building Set...' : 'Generate Practice'}</span>
+                          </button>
+                        </form>
+                      )}
+
+                      {practiceError && (
+                        <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 text-xs text-rose-800 dark:text-rose-200">
+                          {practiceError}
+                        </div>
+                      )}
+
+                      {practiceSession && (
+                        <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-4">
+                          <div className="flex flex-wrap items-center justify-between gap-3">
+                            <div>
+                              <h3 className="text-base font-bold">{practiceSession.title}</h3>
+                              <p className="text-xs text-slate-500">
+                                Target Focus: {practiceSession.focusAreas.join(' · ')}
+                              </p>
+                            </div>
+                            {practiceSubmitted && (
+                              <div className="px-3.5 py-2 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-xs font-bold text-emerald-900 dark:text-emerald-200 tabular-nums">
+                                Self-Practice Score:{' '}
+                                {
+                                  practiceSession.questions.filter(
+                                    (q) => practiceAnswers[q.tempId] === q.correctAnswer
+                                  ).length
+                                }{' '}
+                                / {practiceSession.questions.length}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="space-y-4">
+                            {practiceSession.questions.map((q, idx) => {
+                              const picked = practiceAnswers[q.tempId];
+                              return (
+                                <div
+                                  key={q.tempId}
+                                  className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2.5"
+                                >
+                                  <p className="text-xs font-semibold text-slate-500 uppercase">
+                                    Practice Q{idx + 1} · {q.difficulty}
+                                  </p>
+                                  <div className="text-sm font-medium">
+                                    <MathText text={q.prompt} />
+                                  </div>
+                                  {q.formula && <MathText text={q.formula} />}
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                                    {q.options.map((opt) => {
+                                      const isSelected = picked === opt;
+                                      const isCorrect = opt === q.correctAnswer;
+                                      return (
+                                        <button
+                                          key={opt}
+                                          type="button"
+                                          disabled={practiceSubmitted}
+                                          onClick={() =>
+                                            setPracticeAnswers((prev) => ({ ...prev, [q.tempId]: opt }))
+                                          }
+                                          className={`text-left px-3 py-2 rounded-lg border text-xs transition-colors ${
+                                            practiceSubmitted
+                                              ? isCorrect
+                                                ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200 font-semibold'
+                                                : isSelected
+                                                  ? 'border-rose-500 bg-rose-50 dark:bg-rose-950/40 text-rose-900 dark:text-rose-200'
+                                                  : 'border-slate-200 dark:border-slate-800 opacity-70'
+                                              : isSelected
+                                                ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/50 text-blue-800 dark:text-blue-200 font-semibold'
+                                                : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-blue-400'
+                                          }`}
+                                        >
+                                          <MathText text={opt} />
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                  {practiceSubmitted && (
+                                    <p className="text-xs text-slate-600 dark:text-slate-300 pt-1">
+                                      <span className="font-semibold">Explanation: </span>
+                                      <MathText text={q.explanation} />
+                                    </p>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+
+                          <div className="flex justify-end gap-2">
+                            {!practiceSubmitted ? (
+                              <button
+                                type="button"
+                                onClick={() => setPracticeSubmitted(true)}
+                                className="px-5 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg"
+                              >
+                                Check Practice Answers
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setPracticeAnswers({});
+                                  setPracticeSubmitted(false);
+                                }}
+                                className="px-4 py-2 text-xs font-semibold border border-slate-300 dark:border-slate-700 rounded-lg"
+                              >
+                                Retry Same Set
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
                   </div>
                 )}
 

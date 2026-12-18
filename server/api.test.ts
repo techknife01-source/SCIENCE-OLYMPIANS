@@ -139,3 +139,253 @@ test('registration blocks self-assigning admin role and pending teachers cannot 
   assert.equal(regTeacher.status, 201);
   assert.equal(regTeacher.json.pendingApproval, true);
 });
+
+test('Gemini AI endpoints enforce RBAC, review-before-save, active-exam isolation, admin toggles, and quotas', async () => {
+  const { setAiExecutorForTesting } = await import('./ai');
+  const { db } = await import('./db');
+
+  setAiExecutorForTesting(async ({ input, responseSchema }) => {
+    const schemaProps = (responseSchema as any)?.properties || {};
+    if ('questions' in schemaProps && !('title' in schemaProps)) {
+      return {
+        outputText: JSON.stringify({
+          questions: [
+            {
+              prompt: 'What is the refractive index of a medium where light travels at 2.0e8 m/s?',
+              formula: '$$n = \\frac{c}{v}$$',
+              options: ['1.2', '1.5', '1.8', '2.0'],
+              correctAnswer: '1.5',
+              explanation: 'n = 3.0e8 / 2.0e8 = 1.5.',
+              marks: 4,
+              negativeMarks: 1,
+              difficulty: 'medium',
+            },
+          ],
+        }),
+        inputTokens: 120,
+        outputTokens: 90,
+      };
+    }
+    if ('reply' in schemaProps) {
+      return {
+        outputText: JSON.stringify({
+          reply: 'Snell’s law relates angle of incidence and refraction: $n_1 \\sin \\theta_1 = n_2 \\sin \\theta_2$.',
+          hasPracticeQuestion: true,
+          practiceQuestion: {
+            prompt: 'When light passes from air into glass, its speed:',
+            options: ['Increases', 'Decreases', 'Remains constant', 'Becomes zero'],
+            correctAnswer: 'Decreases',
+            explanation: 'Higher optical density reduces phase velocity v = c/n.',
+            difficulty: 'easy',
+          },
+        }),
+        inputTokens: 80,
+        outputTokens: 70,
+      };
+    }
+    if ('coreConcept' in schemaProps) {
+      return {
+        outputText: JSON.stringify({
+          coreConcept: 'Halogen Electron Affinity Trend',
+          whyMissed: 'Fluorine has a compact 2p shell causing stronger electron-electron repulsion.',
+          stepByStepSolution: 'Chlorine has the most exothermic electron gain enthalpy among halogens.',
+          examTip: 'Remember the Cl > F exception in periodic trends.',
+        }),
+        inputTokens: 90,
+        outputTokens: 60,
+      };
+    }
+    if ('studyPlan' in schemaProps) {
+      const parsedIn = JSON.parse(input);
+      return {
+        outputText: JSON.stringify({
+          summary: `Analyzed ${parsedIn.examsCount} published exams with ${parsedIn.avgPercentage}% average.`,
+          strengths: ['Strong Physics Olympiad accuracy'],
+          weakSubjects: [
+            {
+              subject: 'Chemistry',
+              currentScore: 10, // intentionally wrong to verify server anchors real DB stats!
+              accuracy: 10,
+              diagnosis: 'Periodic trend exception caused 1 error.',
+            },
+          ],
+          weakChapters: [
+            {
+              chapter: 'Atomic Structure & Periodicity',
+              currentScore: 10,
+              accuracy: 10,
+              recommendation: 'Review periodic anomalies.',
+            },
+          ],
+          studyPlan: [
+            {
+              phase: 'Week 1',
+              focus: 'Periodic Trends',
+              actionItems: ['Solve 15 periodicity MCQs'],
+            },
+          ],
+        }),
+        inputTokens: 150,
+        outputTokens: 110,
+      };
+    }
+    return {
+      outputText: JSON.stringify({
+        title: 'Personalized Olympiad Practice',
+        questions: [
+          {
+            prompt: 'Which halogen has the highest electron affinity?',
+            options: ['Fluorine', 'Chlorine', 'Bromine', 'Iodine'],
+            correctAnswer: 'Chlorine',
+            explanation: 'Chlorine releases more energy on electron capture than Fluorine.',
+            marks: 4,
+            negativeMarks: 1,
+            difficulty: 'medium',
+          },
+        ],
+      }),
+      inputTokens: 100,
+      outputTokens: 85,
+    };
+  });
+
+  try {
+    const studentLogin = await apiReq('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'aarav.sharma@olympians.edu', password: 'Student@2026', portalRole: 'student' },
+    });
+    const studentToken = studentLogin.json.token;
+
+    const teacherLogin = await apiReq('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'dr.meera.iyer@olympians.edu', password: 'Teacher@2026', portalRole: 'teacher' },
+    });
+    const teacherToken = teacherLogin.json.token;
+
+    // 1. Student cannot call teacher AI question generator
+    const forbiddenGen = await apiReq('/api/teacher/ai/generate-questions', {
+      method: 'POST',
+      token: studentToken,
+      body: {
+        classId: 'c10',
+        subjectId: 'phy',
+        chapterId: 'ch_phy_opt',
+        topic: 'Refraction',
+        difficulty: 'medium',
+        count: 1,
+      },
+    });
+    assert.equal(forbiddenGen.status, 403);
+
+    // 2. Teacher generates draft MCQs (not yet saved to DB) and then approves batch
+    const countBefore = (db.prepare('SELECT COUNT(*) as c FROM questions').get() as any).c;
+    const genRes = await apiReq('/api/teacher/ai/generate-questions', {
+      method: 'POST',
+      token: teacherToken,
+      body: {
+        classId: 'c10',
+        subjectId: 'phy',
+        chapterId: 'ch_phy_opt',
+        topic: 'Refractive Index',
+        difficulty: 'medium',
+        count: 1,
+      },
+    });
+    assert.equal(genRes.status, 200);
+    assert.equal(genRes.json.draftQuestions.length, 1);
+    const countMid = (db.prepare('SELECT COUNT(*) as c FROM questions').get() as any).c;
+    assert.equal(countMid, countBefore); // Must NOT auto-save before teacher approval!
+
+    const batchSave = await apiReq('/api/teacher/questions/batch', {
+      method: 'POST',
+      token: teacherToken,
+      body: {
+        classId: 'c10',
+        subjectId: 'phy',
+        chapterId: 'ch_phy_opt',
+        questions: genRes.json.draftQuestions,
+      },
+    });
+    assert.equal(batchSave.status, 201);
+    assert.equal(batchSave.json.insertedCount, 1);
+
+    // 3. Student AI Tutor works and persists history
+    const tutorRes = await apiReq('/api/student/ai/tutor', {
+      method: 'POST',
+      token: studentToken,
+      body: { message: 'Explain Snell law please', subjectName: 'Physics', includePracticeQuestion: true },
+    });
+    assert.equal(tutorRes.status, 200);
+    assert.ok(tutorRes.json.assistantMessage.content.includes('Snell'));
+    assert.ok(tutorRes.json.assistantMessage.suggestedQuestion);
+
+    // 4. Student AI Explanation blocked on active in_progress attempt, allowed on published attempt
+    const started = await apiReq('/api/student/exams/ex_phy_mock_1/start', {
+      method: 'POST',
+      token: studentToken,
+      body: { webcamConsented: false },
+    });
+    assert.ok(started.status === 200 || started.status === 201);
+    const activeAttemptId = started.json.attempt.id;
+
+    const blockedActiveExplain = await apiReq('/api/student/ai/explain-question', {
+      method: 'POST',
+      token: studentToken,
+      body: { attemptId: activeAttemptId, questionId: 'q_phy_1' },
+    });
+    assert.equal(blockedActiveExplain.status, 403);
+
+    const publishedExplain = await apiReq('/api/student/ai/explain-question', {
+      method: 'POST',
+      token: studentToken,
+      body: { attemptId: 'att_seed_aarav_chem', questionId: 'q_chem_4' },
+    });
+    assert.equal(publishedExplain.status, 200);
+    assert.equal(publishedExplain.json.coreConcept, 'Halogen Electron Affinity Trend');
+
+    // 5. Performance Analyzer anchors real DB stats (never uses fabricated AI numbers)
+    const perfRes = await apiReq('/api/student/ai/performance-analyze', {
+      method: 'POST',
+      token: studentToken,
+      body: {},
+    });
+    assert.equal(perfRes.status, 200);
+    assert.ok(perfRes.json.report.statsSnapshot.examsCount >= 2);
+    assert.notEqual(perfRes.json.report.weakSubjects[0].accuracy, 10);
+
+    // 6. AI Practice Generator creates personalized practice without adding official results
+    const resultsBefore = (db.prepare('SELECT COUNT(*) as c FROM results').get() as any).c;
+    const practiceRes = await apiReq('/api/student/ai/practice-generate', {
+      method: 'POST',
+      token: studentToken,
+      body: { subjectId: 'chem', difficulty: 'medium', count: 3 },
+    });
+    assert.equal(practiceRes.status, 200);
+    assert.equal(practiceRes.json.session.questions.length, 1);
+    const resultsAfter = (db.prepare('SELECT COUNT(*) as c FROM results').get() as any).c;
+    assert.equal(resultsAfter, resultsBefore);
+
+    // 7. Admin toggle disables AI Tutor (returns 403) and usage logs are populated
+    db.prepare(`UPDATE system_settings SET value = 'false' WHERE key = 'ai_feature_tutor'`).run();
+    const disabledTutor = await apiReq('/api/student/ai/tutor', {
+      method: 'POST',
+      token: studentToken,
+      body: { message: 'Should be blocked' },
+    });
+    assert.equal(disabledTutor.status, 403);
+    db.prepare(`UPDATE system_settings SET value = 'true' WHERE key = 'ai_feature_tutor'`).run();
+
+    // 8. Daily quota enforcement blocks requests once quota reached
+    db.prepare(`UPDATE system_settings SET value = '1' WHERE key = 'ai_daily_user_quota'`).run();
+    const overQuota = await apiReq('/api/student/ai/tutor', {
+      method: 'POST',
+      token: studentToken,
+      body: { message: 'Should hit daily quota' },
+    });
+    assert.equal(overQuota.status, 429);
+    db.prepare(`UPDATE system_settings SET value = '30' WHERE key = 'ai_daily_user_quota'`).run();
+  } finally {
+    setAiExecutorForTesting(null);
+  }
+});
+

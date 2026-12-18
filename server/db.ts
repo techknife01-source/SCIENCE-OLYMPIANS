@@ -251,7 +251,47 @@ export function initializeSchema(): void {
       value TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS ai_usage_logs (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      user_email TEXT NOT NULL,
+      user_role TEXT NOT NULL,
+      feature TEXT NOT NULL,
+      model TEXT NOT NULL,
+      input_tokens INTEGER NOT NULL DEFAULT 0,
+      output_tokens INTEGER NOT NULL DEFAULT 0,
+      estimated_cost_usd REAL NOT NULL DEFAULT 0,
+      latency_ms INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL CHECK (status IN ('success', 'error', 'blocked')),
+      error_message TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_ai_usage_user_created ON ai_usage_logs(user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_ai_usage_created ON ai_usage_logs(created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS ai_tutor_messages (
+      id TEXT PRIMARY KEY,
+      student_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      subject_name TEXT,
+      role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+      content TEXT NOT NULL,
+      suggested_question_json TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_ai_tutor_student_created ON ai_tutor_messages(student_id, created_at ASC);
   `);
+
+  const now = new Date().toISOString();
+  const insertDefaultSetting = db.prepare(
+    `INSERT OR IGNORE INTO system_settings (key, value, updated_at) VALUES (?, ?, ?)`
+  );
+  insertDefaultSetting.run('ai_feature_question_gen', 'true', now);
+  insertDefaultSetting.run('ai_feature_tutor', 'true', now);
+  insertDefaultSetting.run('ai_feature_explanation', 'true', now);
+  insertDefaultSetting.run('ai_feature_analyzer', 'true', now);
+  insertDefaultSetting.run('ai_feature_practice', 'true', now);
+  insertDefaultSetting.run('ai_daily_user_quota', '30', now);
 }
 
 export function logAudit(params: {

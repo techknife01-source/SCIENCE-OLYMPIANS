@@ -33,7 +33,18 @@ import {
   generateStudyMaterialPdfBuffer,
   parseUploadedSpreadsheetRows,
 } from './reports';
+import {
+  AiHttpError,
+  aiRateLimiter,
+  executeAiFeature,
+  getAiFeatureFlags,
+  getAiUsageSummary,
+  getUserDailyAiUsageCount,
+} from './ai';
+import { parseJsonLenient, validateGeneratedMcqs } from '../src/shared/aiValidation';
 import type {
+  AiPerformanceReport,
+  GeneratedMcqDraft,
   Question,
   QuestionPublic,
   StudentResponseMap,
@@ -916,6 +927,8 @@ export function createApp(): express.Express {
       )
       .all();
 
+    const subjects = db.prepare('SELECT id, name, code, description FROM subjects ORDER BY name').all();
+
     res.json({
       profile: student,
       kpis: {
@@ -945,6 +958,9 @@ export function createApp(): express.Express {
       certificates,
       notices,
       materials,
+      subjects,
+      aiFeatures: getAiFeatureFlags(),
+      aiQuotaUsedToday: getUserDailyAiUsageCount(student.id),
     });
   });
 
@@ -1318,6 +1334,662 @@ export function createApp(): express.Express {
     });
   });
 
+  // =========================================================================
+  // STUDENT GEMINI AI ENDPOINTS
+  // =========================================================================
+  app.get('/api/student/ai/tutor/history', requireRole('student'), (req, res) => {
+    const student = req.authUser!;
+    const rows = db
+      .prepare(
+        `SELECT id, role, content, subject_name as subjectName, suggested_question_json, created_at as createdAt
+         FROM ai_tutor_messages
+         WHERE student_id = ?
+         ORDER BY created_at ASC
+         LIMIT 50`
+      )
+      .all(student.id) as any[];
+
+    const messages = rows.map((r) => ({
+      id: r.id,
+      role: r.role,
+      content: r.content,
+      subjectName: r.subjectName ?? null,
+      suggestedQuestion: r.suggested_question_json ? JSON.parse(r.suggested_question_json) : null,
+      createdAt: r.createdAt,
+    }));
+
+    res.json({
+      messages,
+      aiFeatures: getAiFeatureFlags(),
+      quotaUsedToday: getUserDailyAiUsageCount(student.id),
+    });
+  });
+
+  app.delete('/api/student/ai/tutor/history', requireRole('student'), (req, res) => {
+    db.prepare('DELETE FROM ai_tutor_messages WHERE student_id = ?').run(req.authUser!.id);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/student/ai/tutor', requireRole('student'), aiRateLimiter, async (req, res) => {
+    const student = req.authUser!;
+    const schema = z.object({
+      message: z.string().trim().min(2).max(1500),
+      subjectName: z.string().trim().max(80).optional(),
+      includePracticeQuestion: z.boolean().optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Please enter a valid science question.' });
+      return;
+    }
+
+    const recentRows = db
+      .prepare(
+        `SELECT role, content FROM ai_tutor_messages
+         WHERE student_id = ?
+         ORDER BY created_at DESC
+         LIMIT 8`
+      )
+      .all(student.id) as Array<{ role: string; content: string }>;
+
+    const historyTranscript = recentRows
+      .reverse()
+      .map((m) => `${m.role === 'user' ? 'Student' : 'Tutor'}: ${m.content.slice(0, 500)}`)
+      .join('\n');
+
+    const gradeLabel = student.className || 'Class 10';
+    const subjectContext = parsed.data.subjectName ? `Subject Focus: ${parsed.data.subjectName}` : 'General Science Olympiad';
+    const wantPractice = Boolean(parsed.data.includePracticeQuestion);
+
+    const systemInstruction = [
+      `You are an encouraging, scientifically rigorous Science Olympiad Tutor helping a ${gradeLabel} student.`,
+      `Explain science concepts in clear, age-appropriate language suitable for ${gradeLabel}, give concrete scientific examples, and use KaTeX LaTeX ($...$ or $$...$$) for mathematical or chemical formulas when helpful.`,
+      `Never fabricate exam answers for any active live exam. Keep explanations accurate and educational.`,
+      `Respond ONLY with valid JSON matching the provided schema.`,
+    ].join(' ');
+
+    const promptInput = [
+      `Student Grade: ${gradeLabel}`,
+      subjectContext,
+      historyTranscript ? `Recent conversation:\n${historyTranscript}` : '',
+      `Student's new message: ${parsed.data.message}`,
+      wantPractice
+        ? `Also include 1 short multiple-choice practice question (4 distinct options, exact correctAnswer matching one option, and clear explanation) by setting hasPracticeQuestion=true and populating practiceQuestion.`
+        : `Include a practiceQuestion ONLY if the student explicitly asked for a practice question or quiz; otherwise set hasPracticeQuestion=false and leave practiceQuestion fields empty.`,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const responseSchema = {
+      type: 'object',
+      properties: {
+        reply: { type: 'string', description: 'Helpful, clear tutoring explanation with examples.' },
+        hasPracticeQuestion: { type: 'boolean' },
+        practiceQuestion: {
+          type: 'object',
+          properties: {
+            prompt: { type: 'string' },
+            formula: { type: 'string' },
+            options: { type: 'array', items: { type: 'string' } },
+            correctAnswer: { type: 'string' },
+            explanation: { type: 'string' },
+            difficulty: { type: 'string' },
+          },
+          required: ['prompt', 'options', 'correctAnswer', 'explanation', 'difficulty'],
+        },
+      },
+      required: ['reply', 'hasPracticeQuestion', 'practiceQuestion'],
+    };
+
+    try {
+      const aiResult = await executeAiFeature({
+        user: student,
+        feature: 'tutor',
+        systemInstruction,
+        input: promptInput,
+        responseSchema,
+      });
+
+      const jsonBody = parseJsonLenient<{
+        reply?: string;
+        hasPracticeQuestion?: boolean;
+        practiceQuestion?: unknown;
+      }>(aiResult.outputText);
+
+      const replyText = String(jsonBody?.reply ?? '').trim();
+      if (!replyText) {
+        res.status(502).json({ error: 'AI Tutor returned an empty explanation. Please try again.' });
+        return;
+      }
+
+      let suggestedQuestion: GeneratedMcqDraft | null = null;
+      if (jsonBody?.hasPracticeQuestion && jsonBody.practiceQuestion) {
+        const validated = validateGeneratedMcqs([jsonBody.practiceQuestion], { expectedCount: 1 });
+        if (validated.valid.length > 0) {
+          suggestedQuestion = validated.valid[0];
+        }
+      }
+
+      const nowUser = new Date().toISOString();
+      const nowAssistant = new Date(Date.now() + 1).toISOString();
+      const userMsgId = `tm_${crypto.randomUUID().slice(0, 12)}`;
+      const astMsgId = `tm_${crypto.randomUUID().slice(0, 12)}`;
+
+      db.prepare(
+        `INSERT INTO ai_tutor_messages (id, student_id, subject_name, role, content, suggested_question_json, created_at)
+         VALUES (?, ?, ?, 'user', ?, NULL, ?)`
+      ).run(userMsgId, student.id, parsed.data.subjectName || null, parsed.data.message, nowUser);
+
+      db.prepare(
+        `INSERT INTO ai_tutor_messages (id, student_id, subject_name, role, content, suggested_question_json, created_at)
+         VALUES (?, ?, ?, 'assistant', ?, ?, ?)`
+      ).run(
+        astMsgId,
+        student.id,
+        parsed.data.subjectName || null,
+        replyText,
+        suggestedQuestion ? JSON.stringify(suggestedQuestion) : null,
+        nowAssistant
+      );
+
+      res.json({
+        userMessage: {
+          id: userMsgId,
+          role: 'user',
+          content: parsed.data.message,
+          subjectName: parsed.data.subjectName || null,
+          suggestedQuestion: null,
+          createdAt: nowUser,
+        },
+        assistantMessage: {
+          id: astMsgId,
+          role: 'assistant',
+          content: replyText,
+          subjectName: parsed.data.subjectName || null,
+          suggestedQuestion,
+          createdAt: nowAssistant,
+        },
+        quotaUsedToday: getUserDailyAiUsageCount(student.id),
+      });
+    } catch (err: any) {
+      if (err instanceof AiHttpError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      res.status(502).json({ error: err?.message || 'AI Tutor failed to generate a response.' });
+    }
+  });
+
+  app.post('/api/student/ai/explain-question', requireRole('student'), aiRateLimiter, async (req, res) => {
+    const student = req.authUser!;
+    const schema = z.object({
+      attemptId: z.string().min(1),
+      questionId: z.string().min(1),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'attemptId and questionId are required.' });
+      return;
+    }
+
+    const attemptRow = db
+      .prepare(
+        `SELECT a.*, e.title as exam_title, e.results_published
+         FROM exam_attempts a
+         JOIN examinations e ON e.id = a.exam_id
+         WHERE a.id = ? AND a.student_id = ?`
+      )
+      .get(parsed.data.attemptId, student.id) as any;
+
+    if (!attemptRow) {
+      res.status(404).json({ error: 'Examination attempt not found.' });
+      return;
+    }
+
+    // Strict exam integrity guard: never reveal answers or explanations during active exams or before publication!
+    if (attemptRow.status === 'in_progress') {
+      res.status(403).json({
+        error: 'AI explanations are strictly disabled while an examination attempt is in progress.',
+      });
+      return;
+    }
+    if (!Boolean(attemptRow.results_published)) {
+      res.status(403).json({
+        error: 'AI explanations become available only after official results are published by faculty.',
+      });
+      return;
+    }
+
+    const qRow = db
+      .prepare(
+        `SELECT q.*, s.name as subject_name, ch.name as chapter_name, c.name as class_name
+         FROM exam_questions eq
+         JOIN questions q ON q.id = eq.question_id
+         LEFT JOIN subjects s ON s.id = q.subject_id
+         LEFT JOIN chapters ch ON ch.id = q.chapter_id
+         LEFT JOIN classes c ON c.id = q.class_id
+         WHERE eq.exam_id = ? AND q.id = ?`
+      )
+      .get(attemptRow.exam_id, parsed.data.questionId) as any;
+
+    if (!qRow) {
+      res.status(404).json({ error: 'Question not found in this examination.' });
+      return;
+    }
+
+    const responses: StudentResponseMap = JSON.parse(attemptRow.responses_json || '{}');
+    const studentAnswer = responses[qRow.id]?.answer ?? null;
+    const correctAnswer = JSON.parse(qRow.correct_answer_json);
+    const options = JSON.parse(qRow.options_json || '[]');
+
+    const systemInstruction = [
+      `You are a Science Olympiad coach explaining a published post-exam question to a ${qRow.class_name || student.className || 'Class 10'} student.`,
+      `Provide clear, accurate, step-by-step reasoning explaining why the verified correct answer is right and where the student's chosen answer (if incorrect or unattempted) went wrong.`,
+      `Never alter official scores. Use LaTeX ($...$) for equations where helpful. Output valid JSON matching the schema.`,
+    ].join(' ');
+
+    const promptInput = JSON.stringify({
+      examTitle: attemptRow.exam_title,
+      subject: qRow.subject_name,
+      chapter: qRow.chapter_name,
+      questionPrompt: qRow.prompt,
+      formula: qRow.formula || '',
+      options,
+      verifiedCorrectAnswer: correctAnswer,
+      studentAnswer: studentAnswer ?? 'Unattempted',
+      officialSolutionHint: qRow.explanation || '',
+    });
+
+    const responseSchema = {
+      type: 'object',
+      properties: {
+        coreConcept: { type: 'string' },
+        whyMissed: { type: 'string' },
+        stepByStepSolution: { type: 'string' },
+        examTip: { type: 'string' },
+      },
+      required: ['coreConcept', 'whyMissed', 'stepByStepSolution', 'examTip'],
+    };
+
+    try {
+      const aiResult = await executeAiFeature({
+        user: student,
+        feature: 'explanation',
+        systemInstruction,
+        input: promptInput,
+        responseSchema,
+      });
+
+      const body = parseJsonLenient<{
+        coreConcept?: string;
+        whyMissed?: string;
+        stepByStepSolution?: string;
+        examTip?: string;
+      }>(aiResult.outputText);
+
+      res.json({
+        questionId: qRow.id,
+        coreConcept: String(body?.coreConcept || 'Concept Breakdown'),
+        whyMissed: String(body?.whyMissed || ''),
+        stepByStepSolution: String(body?.stepByStepSolution || qRow.explanation || ''),
+        examTip: String(body?.examTip || ''),
+        quotaUsedToday: getUserDailyAiUsageCount(student.id),
+      });
+    } catch (err: any) {
+      if (err instanceof AiHttpError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      res.status(502).json({ error: err?.message || 'Failed to generate AI explanation.' });
+    }
+  });
+
+  app.post('/api/student/ai/performance-analyze', requireRole('student'), aiRateLimiter, async (req, res) => {
+    const student = req.authUser!;
+    const rows = db
+      .prepare(
+        `SELECT r.*, e.title as exam_title, s.name as subject_name
+         FROM results r
+         JOIN examinations e ON e.id = r.exam_id
+         LEFT JOIN subjects s ON s.id = e.subject_id
+         WHERE r.student_id = ? AND e.results_published = 1
+         ORDER BY r.submitted_at DESC`
+      )
+      .all(student.id) as any[];
+
+    if (rows.length === 0) {
+      res.status(400).json({
+        error: 'Complete at least one examination with published results before running AI Performance Analysis.',
+      });
+      return;
+    }
+
+    const avgPercentage = Number(
+      (rows.reduce((sum, r) => sum + Number(r.percentage), 0) / rows.length).toFixed(1)
+    );
+    const highestPercentage = Math.max(...rows.map((r) => Number(r.percentage)));
+    const avgAccuracy = Number(
+      (rows.reduce((sum, r) => sum + Number(r.accuracy), 0) / rows.length).toFixed(1)
+    );
+
+    const subjectAgg = new Map<string, { name: string; obtained: number; total: number; correct: number; attempted: number }>();
+    const chapterAgg = new Map<string, { name: string; obtained: number; total: number; correct: number; attempted: number }>();
+
+    for (const r of rows) {
+      for (const s of JSON.parse(r.subject_breakdown_json || '[]') as any[]) {
+        const cur = subjectAgg.get(s.name) ?? { name: s.name, obtained: 0, total: 0, correct: 0, attempted: 0 };
+        cur.obtained += Number(s.obtainedMarks);
+        cur.total += Number(s.totalMarks);
+        cur.correct += Number(s.correct);
+        cur.attempted += Number(s.correct) + Number(s.incorrect);
+        subjectAgg.set(s.name, cur);
+      }
+      for (const ch of JSON.parse(r.chapter_breakdown_json || '[]') as any[]) {
+        const cur = chapterAgg.get(ch.name) ?? { name: ch.name, obtained: 0, total: 0, correct: 0, attempted: 0 };
+        cur.obtained += Number(ch.obtainedMarks);
+        cur.total += Number(ch.totalMarks);
+        cur.correct += Number(ch.correct);
+        cur.attempted += Number(ch.correct) + Number(ch.incorrect);
+        chapterAgg.set(ch.name, cur);
+      }
+    }
+
+    const subjectPerformance = Array.from(subjectAgg.values()).map((s) => ({
+      name: s.name,
+      scorePercentage: s.total > 0 ? Number(((Math.max(0, s.obtained) / s.total) * 100).toFixed(1)) : 0,
+      accuracy: s.attempted > 0 ? Number(((s.correct / s.attempted) * 100).toFixed(1)) : 0,
+    }));
+
+    const chapterPerformance = Array.from(chapterAgg.values()).map((c) => ({
+      name: c.name,
+      scorePercentage: c.total > 0 ? Number(((Math.max(0, c.obtained) / c.total) * 100).toFixed(1)) : 0,
+      accuracy: c.attempted > 0 ? Number(((c.correct / c.attempted) * 100).toFixed(1)) : 0,
+    }));
+
+    const verifiedSnapshot = {
+      studentName: student.name,
+      grade: student.className || 'Class 10',
+      examsCount: rows.length,
+      avgPercentage,
+      highestPercentage,
+      avgAccuracy,
+      recentExams: rows.slice(0, 6).map((r) => ({
+        examTitle: r.exam_title,
+        percentage: Number(r.percentage),
+        accuracy: Number(r.accuracy),
+        correctCount: Number(r.correct_count),
+        incorrectCount: Number(r.incorrect_count),
+        unattemptedCount: Number(r.unattempted_count),
+      })),
+      subjectPerformance,
+      chapterPerformance,
+    };
+
+    const systemInstruction = [
+      `You are an academic performance analyst for Science Olympians.`,
+      `Analyze ONLY the real verified database metrics provided in the input JSON. Never invent, round arbitrarily, or fabricate exam scores.`,
+      `Identify genuine strengths, weak subjects, weak chapters (prioritizing lowest accuracy/scorePercentage), and produce a practical 3-phase study plan.`,
+      `Respond strictly with valid JSON matching the schema.`,
+    ].join(' ');
+
+    const responseSchema = {
+      type: 'object',
+      properties: {
+        summary: { type: 'string' },
+        strengths: { type: 'array', items: { type: 'string' } },
+        weakSubjects: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              subject: { type: 'string' },
+              currentScore: { type: 'number' },
+              accuracy: { type: 'number' },
+              diagnosis: { type: 'string' },
+            },
+            required: ['subject', 'currentScore', 'accuracy', 'diagnosis'],
+          },
+        },
+        weakChapters: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              chapter: { type: 'string' },
+              currentScore: { type: 'number' },
+              accuracy: { type: 'number' },
+              recommendation: { type: 'string' },
+            },
+            required: ['chapter', 'currentScore', 'accuracy', 'recommendation'],
+          },
+        },
+        studyPlan: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              phase: { type: 'string' },
+              focus: { type: 'string' },
+              actionItems: { type: 'array', items: { type: 'string' } },
+            },
+            required: ['phase', 'focus', 'actionItems'],
+          },
+        },
+      },
+      required: ['summary', 'strengths', 'weakSubjects', 'weakChapters', 'studyPlan'],
+    };
+
+    try {
+      const aiResult = await executeAiFeature({
+        user: student,
+        feature: 'analyzer',
+        systemInstruction,
+        input: JSON.stringify(verifiedSnapshot),
+        responseSchema,
+      });
+
+      const parsedBody = parseJsonLenient<Partial<AiPerformanceReport>>(aiResult.outputText);
+
+      // Anchor numeric fields strictly to verified DB numbers if a subject/chapter matches
+      const subjLookup = new Map(subjectPerformance.map((s) => [s.name.toLowerCase(), s]));
+      const chapLookup = new Map(chapterPerformance.map((c) => [c.name.toLowerCase(), c]));
+
+      const weakSubjects = (Array.isArray(parsedBody?.weakSubjects) ? parsedBody.weakSubjects : []).map((ws) => {
+        const real = subjLookup.get(String(ws.subject || '').toLowerCase());
+        return {
+          subject: real?.name ?? String(ws.subject || 'Science'),
+          currentScore: real ? real.scorePercentage : Number(ws.currentScore || 0),
+          accuracy: real ? real.accuracy : Number(ws.accuracy || 0),
+          diagnosis: String(ws.diagnosis || ''),
+        };
+      });
+
+      const weakChapters = (Array.isArray(parsedBody?.weakChapters) ? parsedBody.weakChapters : []).map((wc) => {
+        const real = chapLookup.get(String(wc.chapter || '').toLowerCase());
+        return {
+          chapter: real?.name ?? String(wc.chapter || 'General'),
+          currentScore: real ? real.scorePercentage : Number(wc.currentScore || 0),
+          accuracy: real ? real.accuracy : Number(wc.accuracy || 0),
+          recommendation: String(wc.recommendation || ''),
+        };
+      });
+
+      const report: AiPerformanceReport = {
+        generatedAt: new Date().toISOString(),
+        statsSnapshot: {
+          examsCount: rows.length,
+          avgPercentage,
+          highestPercentage,
+          avgAccuracy,
+          subjectPerformance,
+          chapterPerformance,
+        },
+        summary: String(parsedBody?.summary || ''),
+        strengths: Array.isArray(parsedBody?.strengths) ? parsedBody.strengths.map(String) : [],
+        weakSubjects,
+        weakChapters,
+        studyPlan: Array.isArray(parsedBody?.studyPlan)
+          ? parsedBody.studyPlan.map((p) => ({
+              phase: String(p.phase || 'Study Block'),
+              focus: String(p.focus || ''),
+              actionItems: Array.isArray(p.actionItems) ? p.actionItems.map(String) : [],
+            }))
+          : [],
+      };
+
+      res.json({
+        report,
+        quotaUsedToday: getUserDailyAiUsageCount(student.id),
+      });
+    } catch (err: any) {
+      if (err instanceof AiHttpError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      res.status(502).json({ error: err?.message || 'Failed to analyze performance.' });
+    }
+  });
+
+  app.post('/api/student/ai/practice-generate', requireRole('student'), aiRateLimiter, async (req, res) => {
+    const student = req.authUser!;
+    const schema = z.object({
+      subjectId: z.string().optional(),
+      topic: z.string().trim().max(160).optional(),
+      difficulty: z.enum(['easy', 'medium', 'hard', 'olympiad']).optional(),
+      count: z.number().int().min(3).max(8).default(5),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid practice configuration.' });
+      return;
+    }
+
+    const gradeLabel = student.className || 'Class 10';
+    let subjectName = 'General Science';
+    if (parsed.data.subjectId) {
+      const sRow = db.prepare('SELECT name FROM subjects WHERE id = ?').get(parsed.data.subjectId) as any;
+      if (sRow?.name) subjectName = sRow.name;
+    }
+
+    // Derive real weak chapters from published results
+    const publishedRows = db
+      .prepare(
+        `SELECT r.chapter_breakdown_json
+         FROM results r
+         JOIN examinations e ON e.id = r.exam_id
+         WHERE r.student_id = ? AND e.results_published = 1`
+      )
+      .all(student.id) as Array<{ chapter_breakdown_json: string }>;
+
+    const chStats = new Map<string, { name: string; correct: number; attempted: number }>();
+    for (const r of publishedRows) {
+      for (const ch of JSON.parse(r.chapter_breakdown_json || '[]') as any[]) {
+        const cur = chStats.get(ch.name) ?? { name: ch.name, correct: 0, attempted: 0 };
+        cur.correct += Number(ch.correct);
+        cur.attempted += Number(ch.correct) + Number(ch.incorrect);
+        chStats.set(ch.name, cur);
+      }
+    }
+
+    const weakFocus = Array.from(chStats.values())
+      .map((c) => ({
+        name: c.name,
+        acc: c.attempted > 0 ? (c.correct / c.attempted) * 100 : 100,
+      }))
+      .sort((a, b) => a.acc - b.acc)
+      .slice(0, 3)
+      .map((c) => `${c.name} (${Math.round(c.acc)}% accuracy)`);
+
+    const targetDiff = parsed.data.difficulty || 'medium';
+    const focusAreas = [
+      ...(parsed.data.topic ? [parsed.data.topic] : []),
+      ...(weakFocus.length > 0 ? weakFocus : [`${gradeLabel} ${subjectName} Olympiad Core`]),
+    ];
+
+    const systemInstruction = [
+      `You are creating a personalized Science Olympiad practice quiz for a ${gradeLabel} student.`,
+      `Generate exactly ${parsed.data.count} high-quality single-correct MCQs with 4 distinct options, exact correctAnswer matching one of the 4 options, and a concise explanation.`,
+      `Leave "formula" as an empty string "" unless a neutral mathematical/scientific formula equation is genuinely part of the prompt—NEVER put the answer or any hint/spoiler in "formula".`,
+      `Do NOT duplicate trivial trivia; calibrate to ${targetDiff} difficulty for ${gradeLabel}.`,
+      `Respond strictly with JSON matching the schema.`,
+    ].join(' ');
+
+    const inputPrompt = JSON.stringify({
+      classLevel: gradeLabel,
+      subject: subjectName,
+      customTopic: parsed.data.topic || null,
+      studentWeakAreasFromResults: weakFocus,
+      difficulty: targetDiff,
+      questionCount: parsed.data.count,
+    });
+
+    const responseSchema = {
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        questions: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              prompt: { type: 'string' },
+              formula: { type: 'string' },
+              options: { type: 'array', items: { type: 'string' } },
+              correctAnswer: { type: 'string' },
+              explanation: { type: 'string' },
+              marks: { type: 'number' },
+              negativeMarks: { type: 'number' },
+              difficulty: { type: 'string' },
+            },
+            required: ['prompt', 'options', 'correctAnswer', 'explanation', 'marks', 'difficulty'],
+          },
+        },
+      },
+      required: ['title', 'questions'],
+    };
+
+    try {
+      const aiResult = await executeAiFeature({
+        user: student,
+        feature: 'practice',
+        systemInstruction,
+        input: inputPrompt,
+        responseSchema,
+      });
+
+      const rawJson = parseJsonLenient<{ title?: string; questions?: unknown }>(aiResult.outputText);
+      const { valid, reasons } = validateGeneratedMcqs(rawJson?.questions, {
+        fallbackDifficulty: targetDiff,
+        expectedCount: parsed.data.count,
+      });
+
+      if (valid.length === 0) {
+        res.status(502).json({
+          error: `AI practice generator produced invalid questions: ${reasons[0] || 'Please retry.'}`,
+        });
+        return;
+      }
+
+      res.json({
+        session: {
+          sessionId: `aip_${crypto.randomUUID().slice(0, 10)}`,
+          title: String(rawJson?.title || `${gradeLabel} ${subjectName} Personalized Practice`),
+          className: gradeLabel,
+          focusAreas,
+          questions: valid,
+          createdAt: new Date().toISOString(),
+        },
+        quotaUsedToday: getUserDailyAiUsageCount(student.id),
+      });
+    } catch (err: any) {
+      if (err instanceof AiHttpError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      res.status(502).json({ error: err?.message || 'Failed to generate AI practice set.' });
+    }
+  });
+
   app.get('/api/student/certificates/:certId/pdf', requireRole('student'), async (req, res) => {
     const student = req.authUser!;
     const cert = db
@@ -1440,6 +2112,8 @@ export function createApp(): express.Express {
       questions,
       exams,
       flaggedAttempts,
+      aiFeatures: getAiFeatureFlags(),
+      aiQuotaUsedToday: getUserDailyAiUsageCount(req.authUser!.id),
     });
   });
 
@@ -1528,6 +2202,224 @@ export function createApp(): express.Express {
   app.delete('/api/teacher/questions/:id', requireRole('teacher', 'admin'), (req, res) => {
     db.prepare('DELETE FROM questions WHERE id = ?').run(req.params.id);
     res.json({ ok: true });
+  });
+
+  // =========================================================================
+  // TEACHER / ADMIN GEMINI AI QUESTION GENERATOR & APPROVAL BATCH SAVE
+  // =========================================================================
+  app.post(
+    '/api/teacher/ai/generate-questions',
+    requireRole('teacher', 'admin'),
+    aiRateLimiter,
+    async (req, res) => {
+      const schema = z.object({
+        classId: z.string().min(1),
+        subjectId: z.string().min(1),
+        chapterId: z.string().min(1),
+        topic: z.string().trim().min(2).max(200),
+        difficulty: z.enum(['easy', 'medium', 'hard', 'olympiad']),
+        count: z.number().int().min(1).max(10).default(5),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid generator parameters.' });
+        return;
+      }
+
+      const d = parsed.data;
+      const cls = db.prepare('SELECT id, name FROM classes WHERE id = ?').get(d.classId) as any;
+      const subj = db.prepare('SELECT id, name FROM subjects WHERE id = ?').get(d.subjectId) as any;
+      const chap = db.prepare('SELECT id, name FROM chapters WHERE id = ?').get(d.chapterId) as any;
+
+      if (!cls || !subj || !chap) {
+        res.status(400).json({ error: 'Selected class, subject, or chapter does not exist.' });
+        return;
+      }
+
+      const systemInstruction = [
+        `You are a senior Science Olympiad question-paper author.`,
+        `Generate exactly ${d.count} original, scientifically accurate single-correct MCQs tailored to ${cls.name}, Subject: ${subj.name}, Chapter: ${chap.name}, Topic: ${d.topic}, Difficulty: ${d.difficulty}.`,
+        `Every question MUST have: prompt, optional neutral LaTeX formula (empty string "" unless a reference equation is needed—never include answer spoilers in formula), exactly 4 distinct options, correctAnswer matching one of those 4 options verbatim, clear step-by-step explanation, marks (e.g. 4), negativeMarks (e.g. 1), and difficulty ("${d.difficulty}").`,
+        `Output strictly valid JSON matching the schema.`,
+      ].join(' ');
+
+      const responseSchema = {
+        type: 'object',
+        properties: {
+          questions: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                prompt: { type: 'string' },
+                formula: { type: 'string' },
+                options: { type: 'array', items: { type: 'string' } },
+                correctAnswer: { type: 'string' },
+                explanation: { type: 'string' },
+                marks: { type: 'number' },
+                negativeMarks: { type: 'number' },
+                difficulty: { type: 'string' },
+              },
+              required: [
+                'prompt',
+                'options',
+                'correctAnswer',
+                'explanation',
+                'marks',
+                'negativeMarks',
+                'difficulty',
+              ],
+            },
+          },
+        },
+        required: ['questions'],
+      };
+
+      try {
+        const aiResult = await executeAiFeature({
+          user: req.authUser!,
+          feature: 'question_gen',
+          systemInstruction,
+          input: JSON.stringify({
+            className: cls.name,
+            subjectName: subj.name,
+            chapterName: chap.name,
+            topic: d.topic,
+            difficulty: d.difficulty,
+            count: d.count,
+          }),
+          responseSchema,
+        });
+
+        const parsedBody = parseJsonLenient<{ questions?: unknown }>(aiResult.outputText);
+        const { valid, rejectedCount, reasons } = validateGeneratedMcqs(parsedBody?.questions, {
+          fallbackDifficulty: d.difficulty,
+          expectedCount: d.count,
+        });
+
+        if (valid.length === 0) {
+          res.status(502).json({
+            error: `Generated questions failed validation: ${reasons[0] || 'Please retry.'}`,
+          });
+          return;
+        }
+
+        // Note: Drafts are NOT persisted yet — teacher must review and approve via /api/teacher/questions/batch
+        res.json({
+          draftQuestions: valid,
+          rejectedCount,
+          metadata: {
+            classId: cls.id,
+            className: cls.name,
+            subjectId: subj.id,
+            subjectName: subj.name,
+            chapterId: chap.id,
+            chapterName: chap.name,
+            topic: d.topic,
+            difficulty: d.difficulty,
+          },
+          quotaUsedToday: getUserDailyAiUsageCount(req.authUser!.id),
+        });
+      } catch (err: any) {
+        if (err instanceof AiHttpError) {
+          res.status(err.status).json({ error: err.message });
+          return;
+        }
+        res.status(502).json({ error: err?.message || 'Failed to generate AI questions.' });
+      }
+    }
+  );
+
+  app.post('/api/teacher/questions/batch', requireRole('teacher', 'admin'), (req, res) => {
+    const itemSchema = z
+      .object({
+        prompt: z.string().trim().min(10).max(2000),
+        formula: z.string().max(1000).nullable().optional(),
+        options: z.array(z.string().trim().min(1)).length(4),
+        correctAnswer: z.string().trim().min(1),
+        explanation: z.string().trim().min(5).max(2000),
+        marks: z.number().positive().max(100).default(4),
+        negativeMarks: z.number().min(0).max(50).default(1),
+        difficulty: z.enum(['easy', 'medium', 'hard', 'olympiad']),
+      })
+      .refine((q) => new Set(q.options.map((o) => o.toLowerCase())).size === 4, {
+        message: 'Each question must have 4 distinct options.',
+      })
+      .refine((q) => q.options.includes(q.correctAnswer), {
+        message: 'Correct answer must match one of the 4 options.',
+      });
+
+    const batchSchema = z.object({
+      classId: z.string().min(1),
+      subjectId: z.string().min(1),
+      chapterId: z.string().min(1),
+      questions: z.array(itemSchema).min(1).max(20),
+    });
+
+    const parsed = batchSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid approved questions payload.' });
+      return;
+    }
+
+    const d = parsed.data;
+    const cls = db.prepare('SELECT id FROM classes WHERE id = ?').get(d.classId);
+    const subj = db.prepare('SELECT id FROM subjects WHERE id = ?').get(d.subjectId);
+    const chap = db.prepare('SELECT id FROM chapters WHERE id = ?').get(d.chapterId);
+    if (!cls || !subj || !chap) {
+      res.status(400).json({ error: 'Invalid class, subject, or chapter reference.' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const insertStmt = db.prepare(
+      `INSERT INTO questions (
+        id, class_id, subject_id, chapter_id, type, difficulty, prompt, formula, image_url,
+        options_json, match_pairs_json, correct_answer_json, explanation, marks, negative_marks, created_by, created_at
+      ) VALUES (?, ?, ?, ?, 'single_mcq', ?, ?, ?, NULL, ?, '[]', ?, ?, ?, ?, ?, ?)`
+    );
+
+    const insertedIds: string[] = [];
+    db.exec('BEGIN');
+    try {
+      for (const q of d.questions) {
+        const qId = `q_${crypto.randomUUID().slice(0, 10)}`;
+        insertStmt.run(
+          qId,
+          d.classId,
+          d.subjectId,
+          d.chapterId,
+          q.difficulty,
+          q.prompt,
+          q.formula || null,
+          JSON.stringify(q.options),
+          JSON.stringify(q.correctAnswer),
+          q.explanation,
+          q.marks,
+          q.negativeMarks,
+          req.authUser!.id,
+          now
+        );
+        insertedIds.push(qId);
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+
+    logAudit({
+      actorId: req.authUser!.id,
+      actorEmail: req.authUser!.email,
+      actorRole: req.authUser!.role,
+      action: 'AI_QUESTIONS_APPROVED_BATCH',
+      targetType: 'question',
+      targetId: insertedIds.join(','),
+      details: `Approved and saved ${insertedIds.length} AI-generated MCQs`,
+      ipAddress: getClientIp(req),
+    });
+
+    res.status(201).json({ insertedCount: insertedIds.length, insertedIds });
   });
 
   app.get('/api/teacher/questions/template', requireRole('teacher', 'admin'), async (_req, res) => {
@@ -2042,6 +2934,8 @@ export function createApp(): express.Express {
       settings,
       supportMessages,
       subjectActivity,
+      aiFeatures: getAiFeatureFlags(),
+      aiUsage: getAiUsageSummary(),
     });
   });
 
@@ -2287,6 +3181,13 @@ export function createApp(): express.Express {
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid settings object.' });
       return;
+    }
+    if ('ai_daily_user_quota' in parsed.data) {
+      const qVal = Number(parsed.data.ai_daily_user_quota);
+      if (!Number.isInteger(qVal) || qVal < 1 || qVal > 500) {
+        res.status(400).json({ error: 'Daily AI user quota must be an integer between 1 and 500.' });
+        return;
+      }
     }
     const now = new Date().toISOString();
     const stmt = db.prepare(

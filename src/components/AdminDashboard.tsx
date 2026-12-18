@@ -13,6 +13,7 @@ import {
   Plus,
   Settings,
   ShieldCheck,
+  Sparkles,
   Sun,
   Trash2,
   Users,
@@ -29,6 +30,8 @@ import {
 } from 'recharts';
 import type {
   AcademicClass,
+  AiFeatureFlags,
+  AiUsageSummary,
   AuditLogItem,
   Chapter,
   NoticeItem,
@@ -73,6 +76,8 @@ interface AdminDashboardData {
     createdAt: string;
   }>;
   subjectActivity: Array<{ subject: string; attempts: number; questions: number }>;
+  aiFeatures: AiFeatureFlags;
+  aiUsage: AiUsageSummary;
 }
 
 interface AdminDashboardProps {
@@ -90,8 +95,9 @@ export function AdminDashboard({
   onGoHome,
   onLogout,
 }: AdminDashboardProps) {
-  const [tab, setTab] = useState<'overview' | 'users' | 'content' | 'security' | 'settings'>('overview');
+  const [tab, setTab] = useState<'overview' | 'users' | 'content' | 'ai' | 'security' | 'settings'>('overview');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const [data, setData] = useState<AdminDashboardData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -231,10 +237,38 @@ export function AdminDashboard({
     }
   }
 
+  async function handleToggleAiFeature(settingKey: string, enabled: boolean) {
+    try {
+      await apiFetch('/api/admin/settings', {
+        method: 'PUT',
+        body: { [settingKey]: enabled ? 'true' : 'false' },
+      });
+      setBanner({ type: 'ok', text: 'AI feature control updated.' });
+      await loadAdmin();
+    } catch (err: any) {
+      setBanner({ type: 'err', text: err.message });
+    }
+  }
+
+  async function handleSaveAiQuota(e: React.FormEvent) {
+    e.preventDefault();
+    try {
+      await apiFetch('/api/admin/settings', {
+        method: 'PUT',
+        body: { ai_daily_user_quota: String(settingsForm.ai_daily_user_quota || '30') },
+      });
+      setBanner({ type: 'ok', text: 'AI daily user quota updated.' });
+      await loadAdmin();
+    } catch (err: any) {
+      setBanner({ type: 'err', text: err.message });
+    }
+  }
+
   const navItems = [
     { id: 'overview', label: 'Analytics Overview', icon: LayoutDashboard },
     { id: 'users', label: 'Users & Approvals', icon: Users },
     { id: 'content', label: 'Content & Catalog', icon: BookOpen },
+    { id: 'ai', label: 'AI Governance', icon: Sparkles },
     { id: 'security', label: 'Security & Audit Logs', icon: ShieldCheck },
     { id: 'settings', label: 'Settings & Backups', icon: Settings },
   ] as const;
@@ -308,25 +342,21 @@ export function AdminDashboard({
 
       <div className="flex-1 flex flex-col min-w-0">
         <header className="h-16 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-4 sm:px-6 flex items-center justify-between gap-4">
-          <div className="min-w-0">
-            <p className="text-sm font-bold truncate">{user.name}</p>
-            <p className="text-xs text-slate-500 truncate">Platform Administrator · {user.email}</p>
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              aria-label="Open mobile navigation"
+              onClick={() => setMobileNavOpen(true)}
+              className="lg:hidden p-2 rounded-lg border border-slate-200 dark:border-slate-800 shrink-0"
+            >
+              <Menu className="w-4 h-4" />
+            </button>
+            <div className="min-w-0">
+              <p className="text-sm font-bold truncate">{user.name}</p>
+              <p className="text-xs text-slate-500 truncate">Platform Administrator · {user.email}</p>
+            </div>
           </div>
           <div className="flex items-center gap-2 shrink-0">
-            <div className="flex lg:hidden gap-1">
-              {navItems.map((n) => (
-                <button
-                  key={n.id}
-                  type="button"
-                  onClick={() => setTab(n.id)}
-                  className={`px-2 py-1 text-xs rounded-lg ${
-                    tab === n.id ? 'bg-violet-700 text-white' : 'border border-slate-200 dark:border-slate-800'
-                  }`}
-                >
-                  {n.label.split(' ')[0]}
-                </button>
-              ))}
-            </div>
             <button
               type="button"
               onClick={onToggleTheme}
@@ -338,12 +368,69 @@ export function AdminDashboard({
             <button
               type="button"
               onClick={onLogout}
-              className="lg:hidden px-2.5 py-1.5 text-xs font-medium text-rose-700 border border-rose-200 rounded-lg"
+              className="lg:hidden px-2.5 py-1.5 text-xs font-medium text-rose-700 dark:text-rose-400 border border-rose-200 dark:border-rose-800 rounded-lg"
             >
               Logout
             </button>
           </div>
         </header>
+
+        {mobileNavOpen && (
+          <div className="fixed inset-0 z-50 bg-slate-950/60 lg:hidden flex">
+            <div className="w-64 bg-white dark:bg-slate-900 h-full p-4 flex flex-col justify-between">
+              <div>
+                <div className="flex items-center justify-between pb-4 border-b border-slate-200 dark:border-slate-800">
+                  <span className="font-bold">Admin Console</span>
+                  <button type="button" aria-label="Close mobile navigation" onClick={() => setMobileNavOpen(false)}>
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                <nav className="mt-4 space-y-1">
+                  {navItems.map((item) => {
+                    const Icon = item.icon;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          setTab(item.id);
+                          setMobileNavOpen(false);
+                        }}
+                        className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-lg text-sm font-medium ${
+                          tab === item.id
+                            ? 'bg-violet-50 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300'
+                            : 'hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <Icon className="w-4 h-4 shrink-0" />
+                        <span>{item.label}</span>
+                      </button>
+                    );
+                  })}
+                </nav>
+              </div>
+              <div className="space-y-1 border-t border-slate-200 dark:border-slate-800 pt-3">
+                <button
+                  type="button"
+                  onClick={onGoHome}
+                  className="w-full flex items-center gap-2.5 px-3 py-2 text-sm rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <Home className="w-4 h-4" />
+                  <span>Public Website</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onLogout}
+                  className="w-full flex items-center gap-2.5 px-3 py-2 text-sm text-rose-600 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                >
+                  <LogOut className="w-4 h-4" />
+                  <span>Sign Out</span>
+                </button>
+              </div>
+            </div>
+            <div className="flex-1" onClick={() => setMobileNavOpen(false)} />
+          </div>
+        )}
 
         <main className="flex-1 p-4 sm:p-6 max-w-[1280px] w-full mx-auto space-y-6">
           {banner && (
@@ -730,6 +817,206 @@ export function AdminDashboard({
                         ))}
                       </div>
                     </form>
+                  </div>
+                </div>
+              )}
+
+              {/* AI GOVERNANCE & COST MONITORING */}
+              {tab === 'ai' && (
+                <div className="space-y-6">
+                  {/* Usage & Cost KPIs */}
+                  <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                    <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+                      <p className="text-xs text-slate-500">Total AI Requests</p>
+                      <p className="text-2xl font-bold tabular-nums">{data.aiUsage.totalCalls}</p>
+                    </div>
+                    <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+                      <p className="text-xs text-slate-500">Successful Calls</p>
+                      <p className="text-2xl font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
+                        {data.aiUsage.successfulCalls}
+                      </p>
+                    </div>
+                    <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+                      <p className="text-xs text-slate-500">Total Tokens Consumed</p>
+                      <p className="text-2xl font-bold tabular-nums">
+                        {(data.aiUsage.totalInputTokens + data.aiUsage.totalOutputTokens).toLocaleString()}
+                      </p>
+                    </div>
+                    <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+                      <p className="text-xs text-slate-500">Estimated Cost (USD)</p>
+                      <p className="text-2xl font-bold tabular-nums text-violet-700 dark:text-violet-400">
+                        ${data.aiUsage.totalEstimatedCostUsd.toFixed(4)}
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Feature Toggles + Daily Quota */}
+                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                    <div className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4">
+                      <div>
+                        <h2 className="text-base font-bold">Gemini AI Feature Switches</h2>
+                        <p className="text-xs text-slate-500">
+                          Enable or disable individual AI capabilities across Student and Teacher portals in real time.
+                        </p>
+                      </div>
+
+                      <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {[
+                          {
+                            key: 'ai_feature_question_gen',
+                            enabled: data.aiFeatures.question_gen,
+                            title: 'AI Question Generator (Teachers)',
+                            desc: 'Drafts structured 4-option MCQs requiring teacher approval.',
+                          },
+                          {
+                            key: 'ai_feature_tutor',
+                            enabled: data.aiFeatures.tutor,
+                            title: 'AI Science Tutor (Students)',
+                            desc: 'Multi-turn grade-appropriate science concept tutor chatbot.',
+                          },
+                          {
+                            key: 'ai_feature_explanation',
+                            enabled: data.aiFeatures.explanation,
+                            title: 'AI Explanation System (Post-Publication)',
+                            desc: 'Step-by-step question explanations available only after results publish.',
+                          },
+                          {
+                            key: 'ai_feature_analyzer',
+                            enabled: data.aiFeatures.analyzer,
+                            title: 'AI Performance Analyzer',
+                            desc: 'Identifies weak chapters and study plans from real database results.',
+                          },
+                          {
+                            key: 'ai_feature_practice',
+                            enabled: data.aiFeatures.practice,
+                            title: 'AI Practice Generator',
+                            desc: 'Personalized non-graded practice quizzes based on student weak areas.',
+                          },
+                        ].map((item) => (
+                          <div key={item.key} className="py-3 flex items-center justify-between gap-4">
+                            <div>
+                              <p className="text-sm font-semibold">{item.title}</p>
+                              <p className="text-xs text-slate-500">{item.desc}</p>
+                            </div>
+                            <button
+                              type="button"
+                              aria-label={`Toggle ${item.title}`}
+                              onClick={() => handleToggleAiFeature(item.key, !item.enabled)}
+                              className={`px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors shrink-0 ${
+                                item.enabled
+                                  ? 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-300'
+                                  : 'bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                              }`}
+                            >
+                              {item.enabled ? 'Enabled' : 'Disabled'}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+
+                      <form onSubmit={handleSaveAiQuota} className="pt-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-end gap-3">
+                        <div>
+                          <label className="block text-xs font-medium mb-1">
+                            Daily AI Quota Per User (requests / 24h)
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={500}
+                            value={settingsForm.ai_daily_user_quota || String(data.aiFeatures.dailyUserQuota)}
+                            onChange={(e) =>
+                              setSettingsForm({ ...settingsForm, ai_daily_user_quota: e.target.value })
+                            }
+                            className="w-32 px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums"
+                          />
+                        </div>
+                        <button
+                          type="submit"
+                          className="px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg"
+                        >
+                          Update Quota
+                        </button>
+                      </form>
+                    </div>
+
+                    <div className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 flex flex-col">
+                      <h2 className="text-base font-bold mb-3">AI Calls by Feature</h2>
+                      {data.aiUsage.byFeature.length === 0 ? (
+                        <p className="text-sm text-slate-500 my-auto text-center py-12">
+                          No Gemini API usage recorded yet.
+                        </p>
+                      ) : (
+                        <div className="h-64">
+                          <ResponsiveContainer width="100%" height="100%">
+                            <BarChart data={data.aiUsage.byFeature}>
+                              <CartesianGrid strokeDasharray="3 3" stroke="#94a3b8" opacity={0.2} />
+                              <XAxis dataKey="feature" tick={{ fontSize: 11 }} />
+                              <YAxis tick={{ fontSize: 11 }} />
+                              <Tooltip />
+                              <Bar dataKey="calls" name="Requests" fill="#7c3aed" radius={[6, 6, 0, 0]} />
+                            </BarChart>
+                          </ResponsiveContainer>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Detailed AI Usage & Cost Logs */}
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5">
+                    <h2 className="text-base font-bold mb-3">Recent AI API Telemetry & Cost Log</h2>
+                    {data.aiUsage.recentLogs.length === 0 ? (
+                      <p className="text-sm text-slate-500">No AI invocations logged yet.</p>
+                    ) : (
+                      <div className="overflow-x-auto max-h-80">
+                        <table className="w-full text-left text-xs">
+                          <thead>
+                            <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                              <th className="py-2 pr-3">Time</th>
+                              <th className="py-2 px-3">User</th>
+                              <th className="py-2 px-3">Feature</th>
+                              <th className="py-2 px-3 text-right">Tokens (In/Out)</th>
+                              <th className="py-2 px-3 text-right">Est. Cost</th>
+                              <th className="py-2 px-3 text-right">Latency</th>
+                              <th className="py-2 pl-3">Status</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                            {data.aiUsage.recentLogs.map((log) => (
+                              <tr key={log.id}>
+                                <td className="py-2 pr-3 font-mono tabular-nums whitespace-nowrap">
+                                  {new Date(log.createdAt).toLocaleString()}
+                                </td>
+                                <td className="py-2 px-3">
+                                  {log.userEmail} ({log.userRole})
+                                </td>
+                                <td className="py-2 px-3 font-mono">{log.feature}</td>
+                                <td className="py-2 px-3 text-right tabular-nums">
+                                  {log.inputTokens} / {log.outputTokens}
+                                </td>
+                                <td className="py-2 px-3 text-right tabular-nums font-mono">
+                                  ${log.estimatedCostUsd.toFixed(5)}
+                                </td>
+                                <td className="py-2 px-3 text-right tabular-nums">{log.latencyMs}ms</td>
+                                <td className="py-2 pl-3">
+                                  <span
+                                    className={`font-semibold uppercase ${
+                                      log.status === 'success'
+                                        ? 'text-emerald-700 dark:text-emerald-400'
+                                        : 'text-rose-700 dark:text-rose-400'
+                                    }`}
+                                  >
+                                    {log.status}
+                                  </span>
+                                  {log.errorMessage && (
+                                    <p className="text-slate-500 max-w-xs truncate">{log.errorMessage}</p>
+                                  )}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
                   </div>
                 </div>
               )}
